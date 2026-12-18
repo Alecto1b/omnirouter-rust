@@ -1,11 +1,12 @@
 pub mod antigravity;
 pub mod codex;
+pub mod compatible;
 pub mod kiro;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::types::{ModelInfo, ProviderExecutor, ProviderKind};
+use omniroute_core::types::{ModelInfo, ProviderExecutor, ProviderKind};
 
 #[derive(Clone)]
 pub struct ProviderRegistry {
@@ -34,12 +35,9 @@ impl ProviderRegistry {
     }
 
     pub fn resolve_model(&self, requested: &str) -> Option<(ProviderKind, String)> {
-        if let Some((prefix, rest)) = requested.split_once('/') {
-            let kind = ProviderKind::from_model_prefix(prefix)?;
-            if !rest.is_empty() && self.executors.contains_key(&kind) {
-                return Some((kind, rest.to_owned()));
-            }
-        }
-        None
+        let (kind, upstream) = omniroute_routing::split_model(requested)?;
+        self.executors
+            .contains_key(&kind)
+            .then(|| (kind, upstream.to_owned()))
     }
 }

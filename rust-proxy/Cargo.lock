@@ -1103,35 +1103,113 @@ dependencies = [
 ]
 
 [[package]]
-name = "omniroute-rust"
+name = "omniroute-core"
 version = "0.1.0"
 dependencies = [
- "aes-gcm",
+ "async-trait",
+ "chrono",
+ "dotenvy",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "omniroute-providers"
+version = "0.1.0"
+dependencies = [
  "async-stream",
  "async-trait",
- "axum",
- "base64",
- "bytes",
- "chrono",
- "crc32fast",
- "dotenvy",
  "futures-util",
  "hex",
  "lru",
+ "omniroute-core",
+ "omniroute-routing",
+ "omniroute-storage",
+ "omniroute-translator",
+ "reqwest",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "omniroute-routing"
+version = "0.1.0"
+dependencies = [
+ "omniroute-core",
+]
+
+[[package]]
+name = "omniroute-rust"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "omniroute-core",
+ "omniroute-providers",
+ "omniroute-server",
+ "omniroute-storage",
+ "reqwest",
+ "sd-notify",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "omniroute-server"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures-util",
+ "hex",
+ "omniroute-core",
+ "omniroute-providers",
+ "omniroute-storage",
  "reqwest",
  "rusqlite",
- "scrypt",
- "sd-notify",
- "serde",
  "serde_json",
  "sha2",
  "thiserror",
  "tokio",
- "tokio-util",
+ "tower",
  "tower-http 0.7.1",
- "tracing",
- "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "omniroute-storage"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "chrono",
+ "hex",
+ "omniroute-core",
+ "rusqlite",
+ "scrypt",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "omniroute-translator"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

@@ -1,18 +1,21 @@
 #![expect(dead_code, reason = "scaffold stubs until kiro-engine implements them")]
 
+pub use omniroute_translator::kiro_eventstream as eventstream;
+pub mod thinking;
+
 use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::Client;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::Kiro429Policy;
-use crate::db::Db;
-use crate::error::UpstreamError;
-use crate::types::{
+use omniroute_core::config::Kiro429Policy;
+use omniroute_core::error::UpstreamError;
+use omniroute_core::types::{
     ChatCompletionRequest, ModelInfo, ProviderConnection, ProviderExecutor, ProviderKind,
     ProviderResponse, RefreshedTokens,
 };
+use omniroute_storage::Db;
 
 pub struct KiroProvider {
     client: Client,
@@ -44,11 +47,18 @@ impl ProviderExecutor for KiroProvider {
         _upstream_model: &str,
         _request: &ChatCompletionRequest,
     ) -> Result<ProviderResponse, UpstreamError> {
-        Err(UpstreamError::Protocol("kiro provider not yet implemented".to_owned()))
+        Err(UpstreamError::Protocol(
+            "kiro provider not yet implemented".to_owned(),
+        ))
     }
 
-    async fn refresh(&self, _connection: &ProviderConnection) -> Result<RefreshedTokens, UpstreamError> {
-        Err(UpstreamError::Refresh("kiro refresh not yet implemented".to_owned()))
+    async fn refresh(
+        &self,
+        _connection: &ProviderConnection,
+    ) -> Result<RefreshedTokens, UpstreamError> {
+        Err(UpstreamError::Refresh(
+            "kiro refresh not yet implemented".to_owned(),
+        ))
     }
 }
 

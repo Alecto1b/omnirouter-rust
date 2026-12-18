@@ -19,7 +19,10 @@ pub enum EventStreamError {
     #[error("frame length {0} out of valid bounds")]
     InvalidLength(usize),
     #[error("headers length {headers_len} exceeds frame length {total_len}")]
-    InvalidHeadersLength { headers_len: usize, total_len: usize },
+    InvalidHeadersLength {
+        headers_len: usize,
+        total_len: usize,
+    },
     #[error("prelude CRC32 mismatch: expected {expected:#010x}, computed {computed:#010x}")]
     PreludeCrcMismatch { expected: u32, computed: u32 },
     #[error("message CRC32 mismatch: expected {expected:#010x}, computed {computed:#010x}")]
@@ -50,7 +53,8 @@ impl EventStreamDecoder {
             return Ok(None);
         }
 
-        let total_len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        let total_len =
+            u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
         if !(MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&total_len) {
             self.buf.clear();
             return Err(EventStreamError::InvalidLength(total_len));
@@ -62,6 +66,10 @@ impl EventStreamDecoder {
 
         let frame_bytes = self.buf.split_to(total_len);
         parse_event_frame(&frame_bytes).map(Some)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
     }
 
     pub fn len(&self) -> usize {
@@ -215,7 +223,8 @@ pub fn encode_event_frame(headers: &[(&str, &str)], payload: Option<&Value>) -> 
         .map(|v| serde_json::to_vec(v).expect("serialize test payload"))
         .unwrap_or_default();
 
-    let total_len = (PRELUDE_LEN + header_bytes.len() + payload_bytes.len() + TRAILING_CRC_LEN) as u32;
+    let total_len =
+        (PRELUDE_LEN + header_bytes.len() + payload_bytes.len() + TRAILING_CRC_LEN) as u32;
     let headers_len = header_bytes.len() as u32;
 
     let mut frame = Vec::with_capacity(total_len as usize);
@@ -238,7 +247,10 @@ mod tests {
     fn round_trip_single_frame() {
         let payload = json!({ "content": "hello world" });
         let encoded = encode_event_frame(
-            &[(":event-type", "assistantResponseEvent"), (":message-type", "event")],
+            &[
+                (":event-type", "assistantResponseEvent"),
+                (":message-type", "event"),
+            ],
             Some(&payload),
         );
         let frame = parse_event_frame(&encoded).expect("valid frame");
@@ -274,7 +286,11 @@ mod tests {
 
         assert_eq!(decoded.len(), 2);
         assert_eq!(
-            decoded[0].payload.as_ref().and_then(|v| v.get("content")).and_then(Value::as_str),
+            decoded[0]
+                .payload
+                .as_ref()
+                .and_then(|v| v.get("content"))
+                .and_then(Value::as_str),
             Some("part1")
         );
         assert_eq!(
@@ -329,7 +345,8 @@ mod tests {
         header_bytes.extend_from_slice(val);
 
         let payload = br#"{"inputTokens":12,"outputTokens":34}"#;
-        let total_len = (PRELUDE_LEN + header_bytes.len() + payload.len() + TRAILING_CRC_LEN) as u32;
+        let total_len =
+            (PRELUDE_LEN + header_bytes.len() + payload.len() + TRAILING_CRC_LEN) as u32;
         let mut frame = Vec::new();
         frame.extend_from_slice(&total_len.to_be_bytes());
         frame.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
@@ -344,7 +361,11 @@ mod tests {
             Some("metricsEvent")
         );
         assert_eq!(
-            parsed.payload.as_ref().and_then(|v| v.get("inputTokens")).and_then(Value::as_u64),
+            parsed
+                .payload
+                .as_ref()
+                .and_then(|v| v.get("inputTokens"))
+                .and_then(Value::as_u64),
             Some(12)
         );
     }

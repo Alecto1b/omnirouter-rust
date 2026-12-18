@@ -1,0 +1,7 @@
+[package]
+name = "omniroute-routing"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+omniroute-core.workspace = true
