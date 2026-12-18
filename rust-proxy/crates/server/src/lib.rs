@@ -1,13 +1,14 @@
+mod auth;
+mod catalog;
 pub mod chat;
 pub mod error;
 mod health;
+mod management;
 
 use axum::{
     Router,
-    http::{StatusCode, header},
     routing::{get, post},
 };
-use chat::{ChatAdmission, PendingPolicy};
 use omniroute_core::config::Config;
 use omniroute_providers::ProviderRegistry;
 use omniroute_storage::Db;
@@ -20,31 +21,39 @@ pub struct AppState {
     pub db: Db,
     pub providers: Arc<ProviderRegistry>,
 }
-
 #[derive(Clone)]
 pub(crate) struct Runtime {
     app: AppState,
-    admission: Arc<dyn ChatAdmission>,
+    admission: Option<Arc<dyn chat::ChatAdmission>>,
+    dispatch: Arc<chat::Dispatch>,
+    started: std::time::Instant,
 }
-
 pub fn router(state: AppState) -> Router {
-    router_with_admission(state, Arc::new(PendingPolicy))
+    build(state, None)
 }
-
-/// The embedding service must authorize the exact request, model and connection.
-/// The default binary does not enable dispatch until its production policy exists.
-pub fn router_with_admission(app: AppState, admission: Arc<dyn ChatAdmission>) -> Router {
+/// Trusted embeddings can provide their existing request policy. Never selected by HTTP.
+pub fn router_with_admission(state: AppState, admission: Arc<dyn chat::ChatAdmission>) -> Router {
+    build(state, Some(admission))
+}
+fn build(app: AppState, admission: Option<Arc<dyn chat::ChatAdmission>>) -> Router {
+    let models = get(catalog::get)
+        .head(catalog::head)
+        .options(catalog::options);
     Router::new()
         .route("/api/health", get(health::live))
         .route("/api/health/ping", get(health::ping))
         .route("/api/monitoring/health", get(health::monitoring))
-        .route(
-            "/v1/models",
-            get(|| async { Err::<(), _>(error::AppError::NotReady) })
-                .head(|| async { (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")]) }),
-        )
+        .route("/api/providers", get(management::providers))
+        .route("/api/combos", get(management::combos))
+        .route("/v1/models", models.clone())
+        .route("/api/v1/models", models)
         .route("/v1/chat/completions", post(chat::completions))
         .route("/api/v1/chat/completions", post(chat::completions))
-        .layer(TraceLayer::new_for_http())
-        .with_state(Runtime { app, admission })
+        .layer(TraceLayer::new_for_http().make_span_with(|req:&axum::extract::Request|tracing::info_span!("http_request",method=%req.method(),path=%req.uri().path())))
+        .with_state(Runtime {
+            app,
+            admission,
+            dispatch: Arc::new(chat::Dispatch::default()),
+            started: std::time::Instant::now(),
+        })
 }

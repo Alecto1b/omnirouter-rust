@@ -2,7 +2,7 @@ use crate::{Runtime, error::AppError};
 use async_trait::async_trait;
 use axum::{
     Json,
-    extract::{OriginalUri, State},
+    extract::{FromRequest, OriginalUri, Request, State},
     http::{HeaderMap, Uri},
     response::{
         IntoResponse, Response,
@@ -12,7 +12,10 @@ use axum::{
 use futures_util::StreamExt;
 use omniroute_core::types::{ChatCompletionRequest, ProviderConnection, ProviderResponse};
 use serde_json::json;
-use std::{convert::Infallible, sync::Arc};
+use std::convert::Infallible;
+#[path = "dispatch.rs"]
+mod dispatch;
+pub(crate) use dispatch::Dispatch;
 
 /// Only trusted server-side policy can grant an already-selected connection.
 /// No caller-supplied grant, base URL or request header configures the transport.
@@ -31,46 +34,50 @@ pub trait ChatAdmission: Send + Sync {
     ) -> Result<Grant, AppError>;
 }
 
-pub(crate) struct PendingPolicy;
-#[async_trait]
-impl ChatAdmission for PendingPolicy {
-    async fn authorize(
-        &self,
-        _: &HeaderMap,
-        _: &Uri,
-        _: &ChatCompletionRequest,
-    ) -> Result<Grant, AppError> {
-        Err(AppError::NotReady)
-    }
-}
-
 pub(crate) async fn completions(
     State(runtime): State<Runtime>,
     OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    Json(request): Json<ChatCompletionRequest>,
+    req: Request,
 ) -> Result<Response, AppError> {
-    let grant = runtime
-        .admission
-        .authorize(&headers, &uri, &request)
-        .await?;
-    if grant.upstream_model.trim().is_empty() || !grant.connection.is_active {
-        return Err(AppError::Unauthorized);
-    }
-    let Some(executor) = runtime
-        .app
-        .providers
-        .get(grant.connection.provider)
-        .map(Arc::clone)
-    else {
-        return Err(AppError::NoAvailableAccount(grant.connection.provider));
+    let headers = req.headers().clone();
+    // Authenticate BEFORE inspecting Content-Type or reading a byte, like the Node route.
+    let key = if runtime.admission.is_none() {
+        crate::auth::client(&runtime, &headers, "chat").await?
+    } else {
+        None
     };
-    match (
-        request.stream,
-        executor
-            .execute(&grant.connection, &grant.upstream_model, &request)
-            .await?,
-    ) {
+    let Json(mut request) = match Json::<ChatCompletionRequest>::from_request(req, &runtime).await {
+        Ok(v) => v,
+        Err(e)
+            if e.status() == axum::http::StatusCode::UNPROCESSABLE_ENTITY
+                || e.status() == axum::http::StatusCode::BAD_REQUEST =>
+        {
+            return Err(AppError::InvalidRequest("invalid chat request".into()));
+        }
+        Err(e) => return Ok(e.into_response()),
+    };
+    request.history_scope = key.as_ref().map(|p| p.id.clone());
+    for k in [
+        "history_scope",
+        "historyScope",
+        "providerSpecificData",
+        "connection",
+        "base_url",
+        "baseUrl",
+        "headers",
+        "api_key",
+        "access_token",
+        "refresh_token",
+    ] {
+        request.extra.remove(k);
+    }
+    if request.model.trim().is_empty() || request.messages.is_empty() {
+        return Err(AppError::InvalidRequest(
+            "model and messages are required".into(),
+        ));
+    }
+    let upstream = dispatch::run(&runtime, &headers, &uri, key.as_ref(), &request).await?;
+    match (request.stream, upstream) {
         (false, ProviderResponse::Json(response)) => Ok(Json(response).into_response()),
         (true, ProviderResponse::Stream(mut upstream)) => {
             let out = async_stream::stream! {

@@ -1,0 +1,158 @@
+use super::*;
+use chrono::SecondsFormat;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::{Map, Value};
+
+pub(super) fn invalid(table: &'static str, why: &'static str) -> DbError {
+    DbError::InvalidRow {
+        table,
+        reason: why.into(),
+    }
+}
+fn date(value: Option<String>) -> Result<Option<DateTime<Utc>>, DbError> {
+    value
+        .map(|s| {
+            DateTime::parse_from_rfc3339(&s)
+                .map(|d| d.to_utc())
+                .map_err(|_| invalid("provider_connections", "invalid timestamp"))
+        })
+        .transpose()
+}
+fn decrypt(cipher: Option<&FieldCipher>, value: Option<String>) -> Result<Option<Secret>, DbError> {
+    value
+        .filter(|s| !s.is_empty())
+        .map(|s| match cipher {
+            Some(c) => Ok(Secret::new(c.decrypt(&s)?)),
+            None if looks_encrypted(&s) => Err(CryptoError::Decrypt.into()),
+            None => Ok(Secret::new(s)),
+        })
+        .transpose()
+}
+impl Db {
+    /// Read a single provider's currently eligible native accounts. Bad cooldowns are
+    /// never treated as expired. No cross-provider credentials or suspended accounts.
+    pub async fn active_connections(
+        &self,
+        kind: ProviderKind,
+    ) -> Result<Vec<ProviderConnection>, DbError> {
+        self.load_connections(kind, None).await
+    }
+    pub async fn connection(
+        &self,
+        kind: ProviderKind,
+        id: &str,
+    ) -> Result<Option<ProviderConnection>, DbError> {
+        Ok(self
+            .load_connections(kind, Some(id.to_owned()))
+            .await?
+            .pop())
+    }
+    async fn load_connections(
+        &self,
+        kind: ProviderKind,
+        id: Option<String>,
+    ) -> Result<Vec<ProviderConnection>, DbError> {
+        let cipher = self.cipher.clone();
+        self.read(move |c|{
+            let mut q=c.prepare("SELECT id,auth_type,priority,access_token,refresh_token,expires_at,
+                project_id,provider_specific_data,rate_limited_until,backoff_level,last_used_at,api_key
+                FROM provider_connections WHERE provider=?1 AND is_active=1 AND (?2 IS NULL OR id=?2)
+                AND (provider<>'groq' OR (auth_type='apikey' AND api_key IS NOT NULL AND length(api_key)>0))
+                AND (rate_limited_until IS NULL OR julianday(rate_limited_until)<=julianday('now'))
+                ORDER BY COALESCE(priority,0) ASC, last_used_at ASC, id ASC")?;
+            let mut rows=q.query(params![kind.as_str(),id])?;let mut result=Vec::new();
+            while let Some(r)=rows.next()? {
+                let raw:String=r.get::<_,Option<String>>(7)?.unwrap_or_else(||"{}".into());
+                let map:Map<String,Value>=serde_json::from_str(&raw).map_err(|_|invalid("provider_connections","invalid provider data"))?;
+                let data=if let Some(cf)=cipher.as_deref(){cf.decrypt_provider_specific_data(&map)?}
+                    else if raw.contains("enc:v1:"){return Err(CryptoError::Decrypt.into())}else{map};
+                let auth_type:Option<String>=r.get(1)?;
+                let token=match auth_type.as_deref(){
+                    Some("apikey") | Some("api_key") => r.get::<_,Option<String>>(11)?,
+                    _=>r.get(3)?,
+                };
+                result.push(ProviderConnection{id:r.get(0)?,provider:kind,auth_type,name:None,priority:r.get::<_,Option<i64>>(2)?.unwrap_or_default(),is_active:true,
+                    access_token:decrypt(cipher.as_deref(),token)?,refresh_token:if kind==ProviderKind::Groq{None}else{decrypt(cipher.as_deref(),r.get(4)?)?},expires_at:date(r.get(5)?)?,
+                    project_id:r.get(6)?,provider_specific_data:data,rate_limited_until:date(r.get(8)?)?,backoff_level:r.get::<_,Option<i64>>(9)?.unwrap_or_default(),
+                    last_used_at:date(r.get(10)?)?});
+            } Ok(result)
+        }).await
+    }
+
+    /// CAS against the refresh and access credentials that actually received the 401.
+    /// If another process refreshed or disabled the row, never replace its credentials.
+    /// Never downgrade to plaintext; preserve rotated tokens, project ID and opaque data.
+    pub async fn save_refreshed(
+        &self,
+        previous: &ProviderConnection,
+        tokens: &RefreshedTokens,
+    ) -> Result<bool, DbError> {
+        let Some(cipher) = self.cipher.clone() else {
+            return Err(DbError::Unsupported(
+                "encrypted credential persistence requires storage key",
+            ));
+        };
+        if tokens.access_token.expose().is_empty()
+            || tokens
+                .refresh_token
+                .as_ref()
+                .is_some_and(|x| x.expose().is_empty())
+        {
+            return Err(invalid("provider_connections", "empty rotated token"));
+        }
+        let old = previous.clone();
+        let tokens = tokens.clone();
+        self.read(move |c|{
+            let t=Transaction::new_unchecked(c,TransactionBehavior::Immediate)?;
+            let current=t.query_row("SELECT access_token,refresh_token,provider_specific_data FROM provider_connections WHERE id=?1 AND provider=?2 AND is_active=1",
+                params![old.id,old.provider.as_str()],|r| Ok((r.get::<_,Option<String>>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?))).optional()?;
+            let Some((a,b,psd))=current else{return Ok(false)};
+            if decrypt(Some(&cipher),a)?!=old.access_token || decrypt(Some(&cipher),b)?!=old.refresh_token {return Ok(false)}
+            let next_psd=if let Some(patch)=tokens.provider_specific_data {
+                let mut map=serde_json::from_str::<Map<String,Value>>(psd.as_deref().unwrap_or("{}")).map_err(|_|invalid("provider_connections","invalid provider data"))?;
+                map.extend(cipher.encrypt_provider_specific_data(&patch)?);
+                Some(Value::Object(map).to_string())
+            }else{None};
+            let expiry=tokens.expires_at.map(|x|x.to_rfc3339_opts(SecondsFormat::Millis,true));
+            let updated=t.execute("UPDATE provider_connections SET access_token=?1,refresh_token=COALESCE(?2,refresh_token),
+                expires_at=COALESCE(?3,expires_at),token_expires_at=COALESCE(?3,token_expires_at),provider_specific_data=COALESCE(?4,provider_specific_data),
+                updated_at=?5 WHERE id=?6 AND provider=?7 AND is_active=1",params![cipher.encrypt(tokens.access_token.expose())?,
+                    tokens.refresh_token.map(|x|cipher.encrypt(x.expose())).transpose()?,expiry,next_psd,Utc::now().to_rfc3339(),old.id,old.provider.as_str()])?;
+            t.commit()?;Ok(updated==1)
+        }).await
+    }
+    pub async fn mark_rate_limited(
+        &self,
+        id: &str,
+        until: DateTime<Utc>,
+        reason: &str,
+    ) -> Result<(), DbError> {
+        let id = id.to_owned();
+        let standard = match reason {
+            "quota" => "quota",
+            "rate_limit" => "rate_limit",
+            _ => "upstream_limit",
+        };
+        self.read(move |c|{c.execute("UPDATE provider_connections SET rate_limited_until=?1, last_error_type=?2, updated_at=?3
+            WHERE id=?4 AND is_active=1 AND (rate_limited_until IS NULL OR julianday(rate_limited_until)<julianday(?1))",
+            params![until.to_rfc3339_opts(SecondsFormat::Millis,true),standard,Utc::now().to_rfc3339(),id])?;Ok(())}).await
+    }
+    pub async fn set_active(&self, id: &str, active: bool) -> Result<(), DbError> {
+        let id = id.to_owned();
+        self.read(move |c| {
+            let count = c.execute(
+                "UPDATE provider_connections SET is_active=?1,updated_at=?2 WHERE id=?3",
+                params![active, Utc::now().to_rfc3339(), id],
+            )?;
+            if count != 1 {
+                return Err(invalid("provider_connections", "missing connection"));
+            }
+            Ok(())
+        })
+        .await
+    }
+    pub async fn record_usage(&self, e: UsageEntry) -> Result<(), DbError> {
+        self.read(move |c|{c.execute("INSERT INTO usage_history(provider,model,connection_id,api_key_id,api_key_name,tokens_input,tokens_output,tokens_cache_read,tokens_reasoning,status,success,latency_ms,ttft_ms,error_code,timestamp)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![e.provider.as_str(),e.model,e.connection_id,e.api_key_id,e.api_key_name,i64::try_from(e.tokens_input).map_err(|_|invalid("usage_history","counter overflow"))?,i64::try_from(e.tokens_output).map_err(|_|invalid("usage_history","counter overflow"))?,i64::try_from(e.tokens_cache_read).map_err(|_|invalid("usage_history","counter overflow"))?,i64::try_from(e.tokens_reasoning).map_err(|_|invalid("usage_history","counter overflow"))?,e.status.to_string(),e.success,i64::try_from(e.latency_ms).map_err(|_|invalid("usage_history","counter overflow"))?,i64::try_from(e.ttft_ms).map_err(|_|invalid("usage_history","counter overflow"))?,e.error_code,e.timestamp.to_rfc3339_opts(SecondsFormat::Millis,true)])?;Ok(())}).await
+    }
+}

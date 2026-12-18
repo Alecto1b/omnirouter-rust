@@ -29,7 +29,17 @@ pub(crate) async fn ping(State(state): State<Runtime>) -> Response {
     }
 }
 
-// Phase 1 supports only the anonymous limited projection, not the authenticated dashboard.
-pub(crate) async fn monitoring() -> Json<Value> {
-    Json(json!({"status":"ok"}))
+pub(crate) async fn monitoring(State(s): State<Runtime>, h: axum::http::HeaderMap) -> Json<Value> {
+    let mut data = match s.app.db.setup_complete().await {
+        Ok(done) => json!({"status":"healthy","setupComplete":done}),
+        Err(_) => json!({"status":"degraded"}),
+    };
+    if crate::auth::management(&s, &h).await.is_ok() {
+        data["timestamp"] = timestamp().into();
+        data["uptime"] = s.started.elapsed().as_secs_f64().into();
+        if let Ok(rows) = s.app.db.provider_metadata().await {
+            data["activeConnections"] = rows.len().into();
+        }
+    }
+    Json(data)
 }

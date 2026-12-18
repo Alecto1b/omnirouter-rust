@@ -1115,6 +1115,8 @@ version = "0.1.0"
 dependencies = [
  "async-stream",
  "async-trait",
+ "chrono",
+ "crc32fast",
  "futures-util",
  "hex",
  "lru",
@@ -1127,6 +1129,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -1166,6 +1169,7 @@ dependencies = [
  "hex",
  "omniroute-core",
  "omniroute-providers",
+ "omniroute-routing",
  "omniroute-storage",
  "reqwest",
  "rusqlite",
@@ -1175,6 +1179,7 @@ dependencies = [
  "tokio",
  "tower",
  "tower-http 0.7.1",
+ "tracing",
  "uuid",
 ]
 

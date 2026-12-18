@@ -1,0 +1,20 @@
+[
+  {
+    "name": "strip unsupported OpenAI fields and per-message metadata",
+    "upstreamModel": "openai/gpt-oss-20b",
+    "request": {"model":"openai/gpt-oss-20b","stream":false,"temperature":0.5,"logprobs":true,"top_logprobs":2,"logit_bias":{"1":-1},"messages":[{"role":"user","name":"fixture-user","content":"hello"},{"role":"assistant","model":"fixture","messageId":"fixture-id","sender":"fixture","reasoning_content":"synthetic","content":"hi"}]},
+    "expected": {"model":"openai/gpt-oss-20b","stream":false,"temperature":0.5,"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"}]}
+  },
+  {
+    "name": "convert none to low for GPT-OSS 20B and drop foreign reasoning envelope",
+    "upstreamModel": "openai/gpt-oss-20b",
+    "request": {"model":"openai/gpt-oss-20b","stream":true,"reasoning":{"effort":"none"},"messages":[{"role":"user","content":"hi"}]},
+    "expected": {"model":"openai/gpt-oss-20b","stream":true,"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}
+  },
+  {
+    "name": "preserve high effort and standard tool linkage on GPT-OSS 20B",
+    "upstreamModel": "openai/gpt-oss-20b",
+    "request": {"model":"openai/gpt-oss-20b","reasoning_effort":"high","output_config":{"effort":"medium"},"messages":[{"role":"tool","name":"fixture-tool","tool_call_id":"call_1","content":"ok"}]},
+    "expected": {"model":"openai/gpt-oss-20b","reasoning_effort":"high","messages":[{"role":"tool","tool_call_id":"call_1","content":"ok"}]}
+  }
+]

@@ -2,6 +2,9 @@ pub mod antigravity;
 pub mod codex;
 pub mod compatible;
 pub mod kiro;
+#[cfg(test)]
+mod native;
+mod restricted;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -41,3 +44,6 @@ impl ProviderRegistry {
             .then(|| (kind, upstream.to_owned()))
     }
 }
+
+#[cfg(test)]
+mod wire_tests;

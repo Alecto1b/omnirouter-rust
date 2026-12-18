@@ -11,6 +11,10 @@ use serde_json::json;
 pub enum AppError {
     #[error("invalid or missing API key")]
     Unauthorized,
+    #[error("client API authentication failed")]
+    ClientAuth { presented: bool },
+    #[error("API key is not permitted for this request")]
+    Forbidden,
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("model `{0}` not found")]
@@ -19,7 +23,7 @@ pub enum AppError {
     NoAvailableAccount(ProviderKind),
     #[error(transparent)]
     Upstream(#[from] UpstreamError),
-    #[error("inference is not available until route authorization is configured")]
+    #[error("configured admission policy is unavailable")]
     NotReady,
     #[error(transparent)]
     Db(#[from] DbError),
@@ -28,9 +32,10 @@ pub enum AppError {
 impl AppError {
     fn status(&self) -> StatusCode {
         match self {
-            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::ClientAuth { .. } | Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::Forbidden => StatusCode::FORBIDDEN,
             Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
-            Self::ModelNotFound(_) => StatusCode::NOT_FOUND,
+            Self::ModelNotFound(_) => StatusCode::BAD_REQUEST,
             Self::NoAvailableAccount(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Upstream(err) => err.client_status(),
             Self::NotReady => StatusCode::SERVICE_UNAVAILABLE,
@@ -40,7 +45,8 @@ impl AppError {
 
     fn error_type(&self) -> &'static str {
         match self {
-            Self::Unauthorized => "authentication_error",
+            Self::ClientAuth { .. } | Self::Unauthorized => "authentication_error",
+            Self::Forbidden => "permission_error",
             Self::InvalidRequest(_) | Self::ModelNotFound(_) => "invalid_request_error",
             Self::NoAvailableAccount(_) | Self::Upstream(_) => "upstream_error",
             Self::NotReady | Self::Db(_) => "server_error",
@@ -50,6 +56,13 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        if let Self::ClientAuth { presented } = self {
+            let id = uuid::Uuid::new_v4().to_string();
+            return (
+                StatusCode::UNAUTHORIZED,[("x-request-id",id.clone()),("x-omniroute-route-class","CLIENT_API".to_string())],
+                Json(json!({"error":{"code":"AUTH_002","message":if presented{"Invalid API key"}else{"Authentication required"},"correlation_id":id}}))
+            ).into_response();
+        }
         let status = self.status();
         let body = json!({
             "error": {
@@ -58,6 +71,20 @@ impl IntoResponse for AppError {
                 "code": status.as_u16(),
             }
         });
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let Self::Upstream(e) = &self
+            && let Some(d) = e.retry_after()
+            && let Ok(v) = axum::http::HeaderValue::from_str(
+                &d.as_secs()
+                    .saturating_add(u64::from(d.subsec_nanos() > 0))
+                    .max(1)
+                    .to_string(),
+            )
+        {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, v);
+        }
+        response
     }
 }
