@@ -1,0 +1,20 @@
+[package]
+name = "omniroute-providers"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+omniroute-core.workspace = true
+omniroute-storage.workspace = true
+omniroute-routing.workspace = true
+omniroute-translator.workspace = true
+async-trait.workspace = true
+hex.workspace = true
+lru.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-stream.workspace = true
+futures-util.workspace = true

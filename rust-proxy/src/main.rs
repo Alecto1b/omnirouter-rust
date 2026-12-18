@@ -53,7 +53,10 @@ async fn run() -> Result<(), StartupError> {
 
     let executors: Vec<Arc<dyn ProviderExecutor>> = vec![
         Arc::new(KiroProvider::new(client.clone(), config.kiro_429)),
-        Arc::new(CodexProvider::new(client.clone(), config.codex_client_version.clone())),
+        Arc::new(CodexProvider::new(
+            client.clone(),
+            config.codex_client_version.clone(),
+        )),
         Arc::new(AntigravityProvider::new(client.clone())),
     ];
     let providers = Arc::new(ProviderRegistry::new(executors));

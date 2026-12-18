@@ -7,7 +7,7 @@ use scrypt::{Params, scrypt};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::types::Secret;
+use omniroute_core::types::Secret;
 
 const ENVELOPE_PREFIX: &str = "enc:v1:";
 const STATIC_SALT: &[u8] = b"omniroute-field-encryption-v1";
@@ -222,6 +222,18 @@ mod tests {
     }
 
     #[test]
+    fn opens_node_webcrypto_compatible_static_and_legacy_fixtures() {
+        // Produced by Node crypto.scryptSync + createCipheriv("aes-256-gcm", key, iv).
+        let cipher = FieldCipher::new(&Secret::new("omniroute-synthetic-fixture-key"));
+        for encoded in [
+            "enc:v1:000102030405060708090a0b0c0d0e0f:3c5c0b03997f7112967ac53da0f6369985c8:d49d8dbf9e2547c1de5830fbd638c2ac",
+            "enc:v1:000102030405060708090a0b0c0d0e0f:cdb84378a07c2c850759adb4c78fe8f65ee2:74ac2b5c4a5357ba6f3e1e3ac82250f5",
+        ] {
+            assert_eq!(cipher.decrypt(encoded).unwrap(), "fixture: tré 🚦");
+        }
+    }
+
+    #[test]
     fn round_trip_encrypt_decrypt() {
         let cipher = FieldCipher::new(&Secret::new("synthetic-test-encryption-key-01"));
         let plaintext = "tok_test_value_1234567890";
@@ -239,7 +251,10 @@ mod tests {
     #[test]
     fn does_not_double_encrypt_and_passes_plaintext_through() {
         let cipher = FieldCipher::new(&Secret::new("synthetic-test-encryption-key-02"));
-        assert_eq!(cipher.decrypt("plain-legacy-token").unwrap(), "plain-legacy-token");
+        assert_eq!(
+            cipher.decrypt("plain-legacy-token").unwrap(),
+            "plain-legacy-token"
+        );
 
         let encrypted = cipher.encrypt("hello-world").unwrap();
         let re_encrypted = cipher.encrypt(&encrypted).unwrap();
@@ -263,15 +278,24 @@ mod tests {
         let ct = cipher_a.encrypt("secret").unwrap();
 
         assert!(matches!(cipher_b.decrypt(&ct), Err(CryptoError::Decrypt)));
-        assert!(matches!(cipher_a.decrypt("enc:v1:bad"), Err(CryptoError::Malformed)));
-        assert!(matches!(cipher_a.decrypt("enc:v1:00:aa:bb"), Err(CryptoError::Malformed)));
+        assert!(matches!(
+            cipher_a.decrypt("enc:v1:bad"),
+            Err(CryptoError::Malformed)
+        ));
+        assert!(matches!(
+            cipher_a.decrypt("enc:v1:00:aa:bb"),
+            Err(CryptoError::Malformed)
+        ));
     }
 
     #[test]
     fn provider_specific_data_encrypts_and_decrypts_client_secret() {
         let cipher = FieldCipher::new(&Secret::new("synthetic-psd-key"));
         let mut psd = Map::new();
-        psd.insert("clientId".to_owned(), Value::String("client-123".to_owned()));
+        psd.insert(
+            "clientId".to_owned(),
+            Value::String("client-123".to_owned()),
+        );
         psd.insert(
             "clientSecret".to_owned(),
             Value::String("super-secret-value".to_owned()),
@@ -281,7 +305,12 @@ mod tests {
         let encrypted = cipher.encrypt_provider_specific_data(&psd).unwrap();
         assert_eq!(encrypted["clientId"], "client-123");
         assert_eq!(encrypted["region"], "us-east-1");
-        assert!(encrypted["clientSecret"].as_str().unwrap().starts_with(ENVELOPE_PREFIX));
+        assert!(
+            encrypted["clientSecret"]
+                .as_str()
+                .unwrap()
+                .starts_with(ENVELOPE_PREFIX)
+        );
 
         let decrypted = cipher.decrypt_provider_specific_data(&encrypted).unwrap();
         assert_eq!(decrypted, psd);

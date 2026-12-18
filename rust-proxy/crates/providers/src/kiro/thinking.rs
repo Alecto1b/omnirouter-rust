@@ -31,7 +31,11 @@ impl InlineThinkingSplitter {
 
         let mut rest = text.as_str();
         while !rest.is_empty() {
-            let target = if self.thinking_mode { CLOSE_TAG } else { OPEN_TAG };
+            let target = if self.thinking_mode {
+                CLOSE_TAG
+            } else {
+                OPEN_TAG
+            };
             if let Some(idx) = rest.find(target) {
                 let before = &rest[..idx];
                 if !before.is_empty() {
@@ -210,10 +214,10 @@ impl ThinkingHistoryCache {
 
             if let Some(content) = current_user.get("content").and_then(Value::as_str) {
                 let mut next_content = content.to_owned();
-                if has_adaptive_thinking {
-                    if let Some(stripped) = strip_leading_thinking_tags(&next_content) {
-                        next_content = stripped;
-                    }
+                if has_adaptive_thinking
+                    && let Some(stripped) = strip_leading_thinking_tags(&next_content)
+                {
+                    next_content = stripped;
                 }
                 if has_tool_results {
                     let without_clock = strip_leading_clock_line(&next_content);
@@ -241,13 +245,13 @@ impl ThinkingHistoryCache {
                     continue;
                 };
 
-                if !arm.contains_key("reasoningContent") {
-                    if let Some((key, value)) = lookup_cached_reasoning(&mut guard, arm, &conversation_id)
-                    {
-                        arm.insert("reasoningContent".to_owned(), value);
-                        injected_keys.push(key);
-                        modified = true;
-                    }
+                if !arm.contains_key("reasoningContent")
+                    && let Some((key, value)) =
+                        lookup_cached_reasoning(&mut guard, arm, &conversation_id)
+                {
+                    arm.insert("reasoningContent".to_owned(), value);
+                    injected_keys.push(key);
+                    modified = true;
                 }
 
                 let has_tool_uses = arm
@@ -308,7 +312,7 @@ impl ThinkingHistoryCache {
     }
 
     #[cfg(test)]
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
@@ -351,7 +355,10 @@ fn lookup_cached_reasoning(
 ) -> Option<(String, Value)> {
     if let Some(tool_uses) = arm.get("toolUses").and_then(Value::as_array) {
         for tu in tool_uses {
-            if let Some(id) = tu.get("toolUseId").and_then(Value::as_str).filter(|s| !s.is_empty())
+            if let Some(id) = tu
+                .get("toolUseId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
             {
                 let key = format!("tool:{id}");
                 if let Some(hit) = cache.get(&key) {
@@ -361,7 +368,11 @@ fn lookup_cached_reasoning(
         }
     }
 
-    let trimmed = arm.get("content").and_then(Value::as_str).unwrap_or("").trim();
+    let trimmed = arm
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     if !conversation_id.is_empty() && !trimmed.is_empty() && trimmed != "(empty)" {
         let key = format!("conv:{conversation_id}:txt:{}", sha256_hex(trimmed));
         if let Some(hit) = cache.get(&key) {
@@ -546,6 +557,8 @@ mod tests {
         assert!(is_retryable_thinking_400("THINKING_SIGNATURE_INVALID"));
         assert!(is_retryable_thinking_400("Improperly formed request."));
         assert!(is_retryable_thinking_400("invalid reasoningContent field"));
-        assert!(!is_retryable_thinking_400("Invalid model. Please select a different model"));
+        assert!(!is_retryable_thinking_400(
+            "Invalid model. Please select a different model"
+        ));
     }
 }

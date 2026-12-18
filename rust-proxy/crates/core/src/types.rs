@@ -32,16 +32,23 @@ impl fmt::Debug for Secret {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
+    OpenAiCompatible,
     Kiro,
     Codex,
     Antigravity,
 }
 
 impl ProviderKind {
-    pub const ALL: [Self; 3] = [Self::Kiro, Self::Codex, Self::Antigravity];
+    pub const ALL: [Self; 4] = [
+        Self::OpenAiCompatible,
+        Self::Kiro,
+        Self::Codex,
+        Self::Antigravity,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::OpenAiCompatible => "openai-compatible",
             Self::Kiro => "kiro",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
@@ -50,6 +57,7 @@ impl ProviderKind {
 
     pub fn model_prefixes(self) -> &'static [&'static str] {
         match self {
+            Self::OpenAiCompatible => &["openai-compatible"],
             Self::Kiro => &["kr", "kiro"],
             Self::Codex => &["cx", "codex"],
             Self::Antigravity => &["agy", "antigravity"],
@@ -363,7 +371,8 @@ pub struct ModelList {
     pub data: Vec<ModelInfo>,
 }
 
-pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<ChatCompletionChunk, UpstreamError>> + Send>>;
+pub type ChunkStream =
+    Pin<Box<dyn Stream<Item = Result<ChatCompletionChunk, UpstreamError>> + Send>>;
 
 pub enum ProviderResponse {
     Stream(ChunkStream),
@@ -383,5 +392,8 @@ pub trait ProviderExecutor: Send + Sync {
         request: &ChatCompletionRequest,
     ) -> Result<ProviderResponse, UpstreamError>;
 
-    async fn refresh(&self, connection: &ProviderConnection) -> Result<RefreshedTokens, UpstreamError>;
+    async fn refresh(
+        &self,
+        connection: &ProviderConnection,
+    ) -> Result<RefreshedTokens, UpstreamError>;
 }

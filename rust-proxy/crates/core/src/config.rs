@@ -46,12 +46,16 @@ struct Source(HashMap<String, String>);
 
 impl Source {
     fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key).map(String::as_str).filter(|v| !v.is_empty())
+        self.0
+            .get(key)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
     }
 
     fn parse<T: FromStr>(&self, key: &'static str, default: T) -> Result<T, ConfigError> {
-        self.get(key)
-            .map_or(Ok(default), |raw| raw.trim().parse().map_err(|_| ConfigError::Invalid { key }))
+        self.get(key).map_or(Ok(default), |raw| {
+            raw.trim().parse().map_err(|_| ConfigError::Invalid { key })
+        })
     }
 }
 
@@ -75,14 +79,16 @@ impl Config {
             storage_encryption_key: source.get("STORAGE_ENCRYPTION_KEY").map(Secret::new),
             require_api_key: source.parse("REQUIRE_API_KEY", false)?,
             kiro_429: Kiro429Policy {
-                max_attempts: source.parse("KIRO_429_MAX_ATTEMPTS", DEFAULT_KIRO_429_MAX_ATTEMPTS)?,
+                max_attempts: source
+                    .parse("KIRO_429_MAX_ATTEMPTS", DEFAULT_KIRO_429_MAX_ATTEMPTS)?,
                 min_delay: Duration::from_millis(source.parse("KIRO_429_MIN_DELAY_MS", 0)?),
                 max_delay: Duration::from_millis(source.parse("KIRO_429_MAX_DELAY_MS", 0)?),
             },
             codex_client_version: source.get("CODEX_CLIENT_VERSION").map(str::to_owned),
-            quota_guard_interval: Duration::from_secs(
-                source.parse("KIRO_QUOTA_GUARD_INTERVAL_SECS", DEFAULT_QUOTA_GUARD_INTERVAL_SECS)?,
-            ),
+            quota_guard_interval: Duration::from_secs(source.parse(
+                "KIRO_QUOTA_GUARD_INTERVAL_SECS",
+                DEFAULT_QUOTA_GUARD_INTERVAL_SECS,
+            )?),
             data_dir,
         })
     }
@@ -96,7 +102,10 @@ fn resolve_data_dir() -> Result<PathBuf, ConfigError> {
 }
 
 fn read_env_file(path: &Path) -> Result<Vec<(String, String)>, ConfigError> {
-    let to_error = |source| ConfigError::EnvFile { path: path.to_owned(), source };
+    let to_error = |source| ConfigError::EnvFile {
+        path: path.to_owned(),
+        source,
+    };
     match dotenvy::from_path_iter(path) {
         Ok(iter) => iter.collect::<Result<_, _>>().map_err(to_error),
         Err(err) if err.not_found() => Ok(Vec::new()),

@@ -1,14 +1,16 @@
-[package]
-name = "omniroute-rust"
+[workspace]
+members = [".", "crates/*"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
 aes-gcm = "0.11.1"
 async-stream = "0.3.6"
 async-trait = "0.1.92"
 axum = "0.8.9"
-base64 = "0.23.1"
 bytes = "1.12.2"
 chrono = { version = "0.4.46", features = ["serde"] }
 crc32fast = "1.5.6"
@@ -30,3 +32,29 @@ tower-http = { version = "0.7.1", features = ["trace", "cors"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 uuid = { version = "1.29.3", features = ["v4", "v5"] }
+
+omniroute-core = { path = "crates/core" }
+omniroute-storage = { path = "crates/storage" }
+omniroute-translator = { path = "crates/translator" }
+omniroute-providers = { path = "crates/providers" }
+omniroute-routing = { path = "crates/routing" }
+omniroute-server = { path = "crates/server" }
+
+[package]
+name = "omniroute-rust"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+omniroute-core.workspace = true
+omniroute-storage.workspace = true
+omniroute-providers.workspace = true
+omniroute-server.workspace = true
+reqwest.workspace = true
+sd-notify.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+axum.workspace = true
+thiserror.workspace = true

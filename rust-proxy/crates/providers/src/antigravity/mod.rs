@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 use reqwest::Client;
 
-use crate::error::UpstreamError;
-use crate::types::{
+use omniroute_core::error::UpstreamError;
+use omniroute_core::types::{
     ChatCompletionRequest, ModelInfo, ProviderConnection, ProviderExecutor, ProviderKind,
     ProviderResponse, RefreshedTokens,
 };
@@ -35,10 +35,17 @@ impl ProviderExecutor for AntigravityProvider {
         _upstream_model: &str,
         _request: &ChatCompletionRequest,
     ) -> Result<ProviderResponse, UpstreamError> {
-        Err(UpstreamError::Protocol("antigravity provider not yet implemented".to_owned()))
+        Err(UpstreamError::Protocol(
+            "antigravity provider not yet implemented".to_owned(),
+        ))
     }
 
-    async fn refresh(&self, _connection: &ProviderConnection) -> Result<RefreshedTokens, UpstreamError> {
-        Err(UpstreamError::Refresh("antigravity refresh not yet implemented".to_owned()))
+    async fn refresh(
+        &self,
+        _connection: &ProviderConnection,
+    ) -> Result<RefreshedTokens, UpstreamError> {
+        Err(UpstreamError::Refresh(
+            "antigravity refresh not yet implemented".to_owned(),
+        ))
     }
 }
