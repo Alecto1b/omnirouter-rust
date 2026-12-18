@@ -6,7 +6,6 @@ edition.workspace = true
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
-dotenvy.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 serde.workspace = true

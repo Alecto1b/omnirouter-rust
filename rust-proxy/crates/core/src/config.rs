@@ -17,7 +17,7 @@ pub enum ConfigError {
     #[error("failed to read {path}: {source}")]
     EnvFile {
         path: PathBuf,
-        source: dotenvy::Error,
+        source: std::io::Error,
     },
     #[error("invalid value for {key}")]
     Invalid { key: &'static str },
@@ -102,13 +102,81 @@ fn resolve_data_dir() -> Result<PathBuf, ConfigError> {
 }
 
 fn read_env_file(path: &Path) -> Result<Vec<(String, String)>, ConfigError> {
-    let to_error = |source| ConfigError::EnvFile {
-        path: path.to_owned(),
-        source,
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(ConfigError::EnvFile {
+                path: path.to_owned(),
+                source,
+            });
+        }
     };
-    match dotenvy::from_path_iter(path) {
-        Ok(iter) => iter.collect::<Result<_, _>>().map_err(to_error),
-        Err(err) if err.not_found() => Ok(Vec::new()),
-        Err(err) => Err(to_error(err)),
+    Ok(parse_env_lines(&contents))
+}
+
+fn parse_env_lines(contents: &str) -> Vec<(String, String)> {
+    contents
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            let entry = trimmed
+                .strip_prefix("export ")
+                .unwrap_or(trimmed)
+                .trim_start();
+            let (raw_key, raw_val) = entry.split_once('=')?;
+            let key = raw_key.trim();
+            if key.is_empty() {
+                return None;
+            }
+            let value = unquote_env_value(raw_val.trim());
+            Some((key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+fn unquote_env_value(raw: &str) -> &str {
+    if raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"'))
+            || (raw.starts_with('\'') && raw.ends_with('\'')))
+    {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_env_lines;
+
+    #[test]
+    fn parses_unquoted_values_with_spaces_and_comments() {
+        let input = r#"
+# comment line
+NODE_OPTIONS=--require /home/alecto/.omniroute/kiro-429-retry.cjs
+export STORAGE_ENCRYPTION_KEY="test-key-with=equals"
+SINGLE='quoted value'
+EMPTY=
+"#;
+        let parsed = parse_env_lines(input);
+        assert_eq!(
+            parsed,
+            vec![
+                (
+                    "NODE_OPTIONS".to_owned(),
+                    "--require /home/alecto/.omniroute/kiro-429-retry.cjs".to_owned()
+                ),
+                (
+                    "STORAGE_ENCRYPTION_KEY".to_owned(),
+                    "test-key-with=equals".to_owned()
+                ),
+                ("SINGLE".to_owned(), "quoted value".to_owned()),
+                ("EMPTY".to_owned(), String::new()),
+            ]
+        );
     }
 }
