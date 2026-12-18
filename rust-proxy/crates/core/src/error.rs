@@ -82,3 +82,45 @@ impl UpstreamError {
         }
     }
 }
+
+/// Retry-After is either decimal seconds or an HTTP date. A service can give an
+/// absolute reset several hours away; treating it as a missing header would shorten
+/// that limit to the local fallback and retry too early.
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    retry_after_at(value, chrono::Utc::now())
+}
+fn retry_after_at(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        // Saturate oversized numeric values instead of abbreviating their limit.
+        return Some(Duration::from_secs(
+            value.parse::<u64>().unwrap_or(u64::MAX),
+        ));
+    }
+    let instant = chrono::DateTime::parse_from_rfc2822(value).ok()?.to_utc();
+    Some((instant - now).to_std().unwrap_or_default())
+}
+#[cfg(test)]
+mod retry_after_tests {
+    use super::*;
+    #[test]
+    fn understands_both_retry_after_forms_without_reducing_long_limits() {
+        let now = "2026-12-18T12:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        assert_eq!(retry_after_at(" 43 ", now), Some(Duration::from_secs(43)));
+        assert_eq!(
+            retry_after_at("Fri, 18 Dec 2026 17:00:00 GMT", now),
+            Some(Duration::from_secs(18000))
+        );
+        assert_eq!(
+            retry_after_at("Fri, 18 Dec 2026 11:00:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            retry_after_at("9999999999999999999999999999", now),
+            Some(Duration::from_secs(u64::MAX))
+        );
+        assert_eq!(retry_after_at("invalid", now), None);
+    }
+}

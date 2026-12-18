@@ -2,7 +2,11 @@
 //! A key's identity is not an authorization grant: endpoint, model, budget,
 //! schedule, IP and other request policies are checked separately by the caller.
 
+mod accounts;
 mod crypto;
+mod fallback;
+mod policy;
+pub use policy::{KeyPolicy, RouteAccount, safe_model};
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -65,7 +69,7 @@ pub struct UsageEntry {
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
-    _cipher: Option<Arc<FieldCipher>>,
+    cipher: Option<Arc<FieldCipher>>,
 }
 
 impl Db {
@@ -81,8 +85,12 @@ impl Db {
         conn.pragma_update(None, "mmap_size", 0)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            _cipher: cipher.map(Arc::new),
+            cipher: cipher.map(Arc::new),
         })
+    }
+
+    pub fn can_store_credentials(&self) -> bool {
+        self.cipher.is_some()
     }
 
     async fn read<T: Send + 'static>(
@@ -95,13 +103,6 @@ impl Db {
             f(&conn)
         })
         .await?
-    }
-
-    pub async fn active_connections(
-        &self,
-        _kind: ProviderKind,
-    ) -> Result<Vec<ProviderConnection>, DbError> {
-        Err(DbError::Unsupported("active_connections"))
     }
 
     /// Finds an active, non-revoked identity, **not** route authorization.
@@ -126,31 +127,6 @@ impl Db {
             if rows.next()?.is_some() { return Err(DbError::InvalidRow { table:"api_keys", reason:"ambiguous key hash".into() }); }
             Ok(Some(record))
         }).await
-    }
-
-    pub async fn save_tokens(
-        &self,
-        _connection_id: &str,
-        _tokens: &RefreshedTokens,
-    ) -> Result<(), DbError> {
-        Err(DbError::Unsupported("save_tokens"))
-    }
-
-    pub async fn mark_rate_limited(
-        &self,
-        _connection_id: &str,
-        _until: DateTime<Utc>,
-        _reason: &str,
-    ) -> Result<(), DbError> {
-        Err(DbError::Unsupported("mark_rate_limited"))
-    }
-
-    pub async fn set_active(&self, _connection_id: &str, _active: bool) -> Result<(), DbError> {
-        Err(DbError::Unsupported("set_active"))
-    }
-
-    pub async fn record_usage(&self, _entry: UsageEntry) -> Result<(), DbError> {
-        Err(DbError::Unsupported("record_usage"))
     }
 
     pub async fn key_values(&self, namespace: &str) -> Result<Vec<(String, String)>, DbError> {

@@ -42,7 +42,7 @@ impl Fixture {
         let path =
             std::env::temp_dir().join(format!("omniroute-gateway-{}.sqlite", uuid::Uuid::new_v4()));
         let seed = rusqlite::Connection::open(&path).unwrap();
-        seed.execute_batch("CREATE TABLE api_keys(id TEXT,name TEXT,allowed_models TEXT,no_log INTEGER,expires_at TEXT,key_hash TEXT,is_active INTEGER,is_banned INTEGER,revoked_at TEXT);").unwrap();
+        seed.execute_batch("CREATE TABLE key_value(namespace TEXT,key TEXT,value TEXT);INSERT INTO key_value VALUES('settings','setupComplete','true');CREATE TABLE api_keys(id TEXT,name TEXT,allowed_models TEXT,no_log INTEGER,expires_at TEXT,key_hash TEXT,is_active INTEGER,is_banned INTEGER,revoked_at TEXT);").unwrap();
         seed.execute("INSERT INTO api_keys VALUES('test-id','synthetic','[\"alias/chat\"]',1,NULL,?1,1,0,NULL)",[hex::encode(Sha256::digest(b"fixture-caller"))]).unwrap();
         Self {
             db: Db::open(&path, None).unwrap(),
@@ -57,6 +57,10 @@ impl Fixture {
                 db_path: self.path.clone(),
                 storage_encryption_key: None,
                 require_api_key: true,
+                default_rate_limited: false,
+                enable_groq: false,
+                needs_node_content_policy: false,
+                catalog_prefix: "dual".into(),
                 kiro_429: Kiro429Policy {
                     max_attempts: 1,
                     min_delay: Duration::ZERO,
@@ -148,6 +152,7 @@ async fn upstream(
     assert_eq!(body["reasoning_effort"], "low");
     assert_eq!(body["include_thoughts"], false);
     assert_eq!(body["tools"][0]["function"]["name"], "sample");
+    assert!(body.get("history_scope").is_none());
     count.fetch_add(1, Ordering::SeqCst);
     if body["stream"] == true {
         let chunk = json!({"id":"demo","object":"chat.completion.chunk","created":1,"model":"fixture/model","choices":[{"index":0,"delta":{"content":"hi 🚦"},"finish_reason":null}]});
@@ -254,13 +259,15 @@ async fn authorized_synthetic_request_reaches_http_upstream_for_json_and_sse_onl
 async fn configured_routes_have_public_probe_but_no_unguarded_catalog_or_management_data() {
     let f = Fixture::new();
     let app = router(f.state(vec![]));
+    // Compare the public contract, not just a 200 or an equal property count.
     for (path, fields) in [("/api/health", 2usize), ("/api/health/ping", 3)] {
         let res = app
             .clone()
-            .oneshot(request("GET", path, Value::Null, "wrong"))
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "application/json");
         assert_eq!(
             res.headers()[header::CACHE_CONTROL],
             "no-store, no-cache, must-revalidate"
@@ -269,6 +276,9 @@ async fn configured_routes_have_public_probe_but_no_unguarded_catalog_or_managem
         assert_eq!(json.as_object().unwrap().len(), fields);
         assert_eq!(json["status"], "ok");
         chrono::DateTime::parse_from_rfc3339(json["timestamp"].as_str().unwrap()).unwrap();
+        if fields == 3 {
+            assert!(json["latencyMs"].as_u64().is_some());
+        }
     }
     let mon = app
         .clone()
@@ -282,21 +292,22 @@ async fn configured_routes_have_public_probe_but_no_unguarded_catalog_or_managem
         .unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&bytes(mon).await).unwrap(),
-        json!({"status":"ok"})
+        json!({"status":"healthy","setupComplete":true})
     );
     let head = app
         .clone()
         .oneshot(request("HEAD", "/v1/models", Value::Null, "wrong"))
         .await
         .unwrap();
-    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(head.headers()[header::CONTENT_TYPE], "application/json");
     assert_eq!(bytes(head).await, "");
     let get = app
         .clone()
         .oneshot(request("GET", "/v1/models", Value::Null, "wrong"))
         .await
         .unwrap();
-    assert_eq!(get.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(get.status(), StatusCode::UNAUTHORIZED);
     for path in ["/api/providers", "/api/combos"] {
         assert_eq!(
             app.clone()
@@ -304,7 +315,7 @@ async fn configured_routes_have_public_probe_but_no_unguarded_catalog_or_managem
                 .await
                 .unwrap()
                 .status(),
-            StatusCode::NOT_FOUND
+            StatusCode::FORBIDDEN
         );
     }
 }
@@ -367,3 +378,6 @@ async fn truncated_or_rejected_upstream_is_not_a_successful_stream_or_disclosure
     task.abort();
     let _ = task.await;
 }
+
+#[path = "support/policy.rs"]
+mod policy_tests;

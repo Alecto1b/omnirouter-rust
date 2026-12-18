@@ -32,6 +32,7 @@ impl fmt::Debug for Secret {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
+    Groq,
     OpenAiCompatible,
     Kiro,
     Codex,
@@ -39,7 +40,8 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
+        Self::Groq,
         Self::OpenAiCompatible,
         Self::Kiro,
         Self::Codex,
@@ -48,6 +50,7 @@ impl ProviderKind {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Groq => "groq",
             Self::OpenAiCompatible => "openai-compatible",
             Self::Kiro => "kiro",
             Self::Codex => "codex",
@@ -57,6 +60,7 @@ impl ProviderKind {
 
     pub fn model_prefixes(self) -> &'static [&'static str] {
         match self {
+            Self::Groq => &["groq"],
             Self::OpenAiCompatible => &["openai-compatible"],
             Self::Kiro => &["kr", "kiro"],
             Self::Codex => &["cx", "codex"],
@@ -214,6 +218,9 @@ pub struct StreamOptions {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatCompletionRequest {
+    /// Trusted server assignment; never deserialize, serialize or trust headers for this field.
+    #[serde(skip)]
+    pub history_scope: Option<String>,
     pub model: String,
     pub messages: Vec<ChatMessage>,
     #[serde(default)]

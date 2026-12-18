@@ -1,0 +1,334 @@
+use crate::{Runtime, auth, error::AppError};
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::IntoResponse,
+};
+use omniroute_core::types::ProviderKind;
+use omniroute_routing::{connection_excludes, wildcard};
+use omniroute_storage::{KeyPolicy, RouteAccount, safe_model};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
+
+/// Snapshot of the declared chat IDs in the co-located native and Groq registries;
+/// no live provider discovery or account credentials are needed to load this file.
+static NATIVE: LazyLock<BTreeMap<String, Vec<Value>>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../routing/src/native-models.json"))
+        .expect("bundled catalog")
+});
+#[derive(Clone)]
+pub(crate) struct Entry {
+    pub id: String,
+    pub canonical: String,
+    pub raw: String,
+    pub owner: String,
+    pub connection_ids: Vec<(String, i64)>,
+    pub kind: Option<ProviderKind>,
+    pub metadata: Value,
+}
+fn alias(provider: &str) -> &str {
+    match provider {
+        "kiro" => "kr",
+        "codex" => "cx",
+        x => x,
+    }
+}
+fn rules(value: Option<&Value>) -> Result<Vec<String>, AppError> {
+    match value {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| AppError::NotReady),
+    }
+}
+pub(crate) fn matches_key(k: &KeyPolicy, alias: &str, canonical: &str, raw: &str) -> bool {
+    // Match qualified request scopes to their provider and public alias, NOT a bare
+    // suffix shared by different providers. Apply blocks conservatively across aliases.
+    let blocked = k
+        .blocked
+        .iter()
+        .any(|p| p.len() > 512 || [alias, canonical, raw].iter().any(|v| wildcard(v, p)));
+    let allowed = k.models.iter().any(|p| {
+        [alias, canonical]
+            .iter()
+            .any(|v| omniroute_routing::key_allow_match(v, p))
+    });
+    !blocked && (allowed || (!k.restricted && k.models.is_empty()))
+}
+type SourceModel = (String, Option<String>, Value, bool);
+pub(crate) async fn entries(
+    runtime: &Runtime,
+    key: Option<&KeyPolicy>,
+    configured: bool,
+    for_routing: bool,
+) -> Result<Vec<Entry>, AppError> {
+    let db = &runtime.app.db;
+    let settings = db.catalog_settings().await?;
+    let blocked = rules(settings.get("blockedProviders"))?;
+    let allowed_visibility = rules(settings.get("modelVisibilityAllowlist"))?;
+    let denied_visibility = rules(settings.get("modelVisibilityDenylist"))?;
+    let hide_paid = settings
+        .get("hidePaidModels")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let accounts = db.route_accounts().await?;
+    let mut sources: Vec<SourceModel> = NATIVE
+        .iter()
+        .flat_map(|(provider, items)| {
+            items
+                .iter()
+                .map(move |row| (provider.clone(), None, row.clone(), false))
+        })
+        .collect();
+    let mut hidden = BTreeSet::new();
+    let mut inventories: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for ns in [
+        "syncedAvailableModels",
+        "customModels",
+        "modelCompatOverrides",
+    ] {
+        for (k, raw) in db.key_values(ns).await? {
+            let (owner, connection) = if ns == "syncedAvailableModels" {
+                match k.split_once(':') {
+                    Some((a, c)) => (a, Some(c.to_string())),
+                    None => (k.as_str(), None),
+                }
+            } else {
+                (k.as_str(), None)
+            };
+            let models: Vec<Value> = serde_json::from_str(&raw).map_err(|_| AppError::NotReady)?;
+            for v in models {
+                let id = v.get("id").and_then(Value::as_str).or_else(|| {
+                    if ns == "syncedAvailableModels" {
+                        v.as_str()
+                    } else {
+                        None
+                    }
+                });
+                let Some(id) = id.filter(|x| safe_model(x)) else {
+                    continue;
+                };
+                if let Some(c) = &connection {
+                    inventories
+                        .entry((owner.to_string(), c.clone()))
+                        .or_default()
+                        .insert(id.to_string());
+                }
+                if v.get("isHidden") == Some(&Value::Bool(true))
+                    || v.pointer("/hiddenModalities/chat") == Some(&Value::Bool(true))
+                {
+                    hidden.insert((owner.to_owned(), id.to_owned()));
+                }
+                if ns != "modelCompatOverrides" {
+                    sources.push((
+                        owner.to_owned(),
+                        connection.clone(),
+                        if v.is_string() { json!({"id":id}) } else { v },
+                        ns == "customModels",
+                    ));
+                }
+            }
+        }
+    }
+    let mut result: BTreeMap<String, Entry> = BTreeMap::new();
+    for (provider, scope, v, custom) in sources {
+        let raw = v["id"].as_str().unwrap_or("");
+        if !safe_model(raw) || hidden.contains(&(provider.clone(), raw.into())) {
+            continue;
+        }
+        if hide_paid && v.get("isFree") != Some(&Value::Bool(true)) {
+            continue;
+        }
+        if let Some(ends) = v["supportedEndpoints"].as_array()
+            && !ends.iter().any(|x| {
+                matches!(
+                    x.as_str(),
+                    Some("chat" | "chat-completions" | "responses" | "messages")
+                )
+            })
+        {
+            continue;
+        }
+        let group: Vec<&RouteAccount> = accounts
+            .iter()
+            .filter(|a| {
+                a.provider == provider
+                    && key.is_none_or(|k| k.connections.is_empty() || k.connections.contains(&a.id))
+            })
+            .collect();
+        let Some(first) = group.first() else { continue };
+        if !first
+            .kind
+            .is_some_and(|k| runtime.app.providers.get(k).is_some())
+        {
+            continue;
+        }
+        let prefix = first
+            .prefix
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| alias(&provider));
+        let public_owner = if first.prefix.is_some() {
+            prefix
+        } else {
+            provider.as_str()
+        };
+        if !safe_model(prefix) || blocked.iter().any(|x| x == prefix || x == &provider) {
+            continue;
+        }
+        let id = format!("{prefix}/{raw}");
+        let canonical = format!("{public_owner}/{raw}");
+        if !allowed_visibility.is_empty()
+            && !allowed_visibility.iter().any(|p| {
+                [id.as_str(), canonical.as_str(), raw]
+                    .iter()
+                    .any(|s| omniroute_routing::exposure_match(s, p))
+            })
+        {
+            continue;
+        }
+        if denied_visibility.iter().any(|p| {
+            if p.len() > 512 {
+                return true;
+            }
+            [id.as_str(), canonical.as_str(), raw]
+                .iter()
+                .any(|s| omniroute_routing::exposure_match(s, p))
+        }) {
+            continue;
+        }
+        if key.is_some_and(|k| !matches_key(k, &id, &canonical, raw)) {
+            continue;
+        }
+        let mut usable: Vec<_> = group
+            .iter()
+            .filter(|a| {
+                a.ready
+                    && scope.as_ref().is_none_or(|sc| sc == &a.id)
+                    && !connection_excludes(&a.exclusions, raw)
+                    && inventories
+                        .get(&(provider.clone(), a.id.clone()))
+                        .is_none_or(|set| set.contains(raw))
+            })
+            .map(|a| (a.id.clone(), a.priority))
+            .collect();
+        if !for_routing && (configured || custom || scope.is_some()) && usable.is_empty() {
+            continue;
+        }
+        let mut meta = json!({"id":id,"object":"model","created":chrono::Utc::now().timestamp(),"owned_by":public_owner,"permission":[],"root":raw,"parent":null});
+        if custom {
+            meta["custom"] = true.into();
+        }
+        for (dst, src) in [
+            ("context_length", ["inputTokenLimit", "contextLength"]),
+            ("max_output_tokens", ["outputTokenLimit", "maxOutputTokens"]),
+        ] {
+            if let Some(n) = src.into_iter().find_map(|k| v[k].as_u64()) {
+                meta[dst] = n.into();
+            }
+        }
+        if let Some(old) = result.get(&id) {
+            usable.extend(old.connection_ids.iter().cloned());
+            usable.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+            usable.dedup();
+        }
+        result.insert(
+            id.clone(),
+            Entry {
+                id,
+                canonical,
+                raw: raw.into(),
+                owner: public_owner.into(),
+                kind: first.kind,
+                connection_ids: usable,
+                metadata: meta,
+            },
+        );
+    }
+    Ok(result.into_values().collect())
+}
+pub(crate) async fn get(
+    State(state): State<Runtime>,
+    h: HeaderMap,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Result<Json<Value>, AppError> {
+    let k = auth::client(&state, &h, "models").await?;
+    let default = state
+        .app
+        .db
+        .feature_flag("MODELS_CATALOG_PREFIX_MODE")
+        .await?
+        .unwrap_or_else(|| state.app.config.catalog_prefix.clone());
+    let mode = params
+        .get("prefix")
+        .filter(|v| matches!(v.as_str(), "alias" | "canonical" | "dual"))
+        .unwrap_or(&default)
+        .as_str();
+    let mut data = BTreeMap::new();
+    if k.as_ref().is_none_or(|k| k.catalog_models) {
+        for e in entries(
+            &state,
+            k.as_ref(),
+            params.get("configuredOnly").is_some_and(|v| v == "true"),
+            false,
+        )
+        .await?
+        {
+            if mode != "canonical" || e.id == e.canonical {
+                data.insert(e.id.clone(), e.metadata.clone());
+            }
+            if mode != "alias" && e.id != e.canonical {
+                let mut value = e.metadata;
+                value["id"] = e.canonical.clone().into();
+                if mode != "canonical" {
+                    value["parent"] = e.id.into();
+                }
+                data.insert(e.canonical, value);
+            }
+        }
+    }
+    let mut rows: Vec<_> = data.into_values().collect();
+    let after = params.get("after").filter(|s| !s.is_empty());
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .map(|n| n.min(10000));
+    let mut body = json!({"object":"list"});
+    if after.is_some() || limit.is_some() {
+        let start = after
+            .and_then(|a| {
+                rows.iter()
+                    .position(|v| v["id"].as_str() == Some(a.as_str()))
+            })
+            .map_or(0, |n| n + 1);
+        rows.drain(..start);
+        body["has_more"] = limit.is_some_and(|n| n < rows.len()).into();
+        if let Some(n) = limit {
+            rows.truncate(n)
+        }
+        if let Some(last) = rows.last() {
+            body["last_id"] = last["id"].clone()
+        }
+    }
+    body["data"] = Value::Array(rows);
+    Ok(Json(body))
+}
+pub(crate) async fn head(
+    State(state): State<Runtime>,
+    h: HeaderMap,
+) -> Result<impl IntoResponse, AppError> {
+    auth::client(&state, &h, "models").await?;
+    Ok((StatusCode::OK, [(header::CONTENT_TYPE, "application/json")]))
+}
+pub(crate) async fn options() -> impl IntoResponse {
+    (
+        [
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS"),
+            (header::ACCESS_CONTROL_ALLOW_HEADERS, "*"),
+        ],
+        (),
+    )
+}

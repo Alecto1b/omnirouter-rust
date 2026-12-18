@@ -4,9 +4,7 @@ use std::time::Duration;
 use omniroute_rust::config::{Config, ConfigError};
 use omniroute_rust::db::{Db, DbError, FieldCipher};
 use omniroute_rust::providers::ProviderRegistry;
-use omniroute_rust::providers::antigravity::AntigravityProvider;
-use omniroute_rust::providers::codex::CodexProvider;
-use omniroute_rust::providers::kiro::{KiroProvider, run_quota_guard};
+use omniroute_rust::providers::compatible::OpenAiCompatibleProvider;
 use omniroute_rust::server::{self, AppState};
 use omniroute_rust::types::ProviderExecutor;
 use sd_notify::NotifyState;
@@ -21,8 +19,10 @@ enum StartupError {
     Config(#[from] ConfigError),
     #[error(transparent)]
     Db(#[from] DbError),
-    #[error("failed to build HTTP client: {0}")]
-    HttpClient(#[from] reqwest::Error),
+    #[error("invalid upstream configuration: {0}")]
+    Provider(#[from] omniroute_core::error::UpstreamError),
+    #[error("an externally bound inference endpoint requires REQUIRE_API_KEY=true")]
+    PublicWithoutAuth,
     #[error("server I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -46,28 +46,17 @@ async fn run() -> Result<(), StartupError> {
     let cipher = config.storage_encryption_key.as_ref().map(FieldCipher::new);
     let db = Db::open(&config.db_path, cipher)?;
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .build()?;
-
-    let executors: Vec<Arc<dyn ProviderExecutor>> = vec![
-        Arc::new(KiroProvider::new(client.clone(), config.kiro_429)),
-        Arc::new(CodexProvider::new(
-            client.clone(),
-            config.codex_client_version.clone(),
-        )),
-        Arc::new(AntigravityProvider::new(client.clone())),
-    ];
+    // Do not use subscription, desktop OAuth, or stored native-client tokens as
+    // third-party upstream credentials. No provider network work occurs at startup.
+    let mut executors: Vec<Arc<dyn ProviderExecutor>> = vec![];
+    if config.enable_groq {
+        if !config.bind.ip().is_loopback() && !config.require_api_key {
+            return Err(StartupError::PublicWithoutAuth);
+        }
+        executors.push(Arc::new(OpenAiCompatibleProvider::groq()?));
+    }
     let providers = Arc::new(ProviderRegistry::new(executors));
-
     let shutdown = CancellationToken::new();
-    let quota_task = tokio::spawn(run_quota_guard(
-        client,
-        db.clone(),
-        config.quota_guard_interval,
-        shutdown.clone(),
-    ));
     let watchdog_task = spawn_watchdog(shutdown.clone());
 
     let state = AppState {
@@ -85,7 +74,6 @@ async fn run() -> Result<(), StartupError> {
 
     notify_systemd(&[NotifyState::Stopping]);
     shutdown.cancel();
-    let _ = quota_task.await;
     if let Some(task) = watchdog_task {
         let _ = task.await;
     }

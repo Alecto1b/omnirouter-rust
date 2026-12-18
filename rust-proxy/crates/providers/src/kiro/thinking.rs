@@ -289,8 +289,8 @@ impl ThinkingHistoryCache {
 
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         for id in tool_use_ids {
-            if !id.is_empty() {
-                guard.put(format!("tool:{id}"), entry.clone());
+            if !id.is_empty() && !conversation_id.is_empty() {
+                guard.put(format!("conv:{conversation_id}:tool:{id}"), entry.clone());
             }
         }
 
@@ -360,7 +360,10 @@ fn lookup_cached_reasoning(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                let key = format!("tool:{id}");
+                if conversation_id.is_empty() {
+                    continue;
+                }
+                let key = format!("conv:{conversation_id}:tool:{id}");
                 if let Some(hit) = cache.get(&key) {
                     return Some((key, hit.clone()));
                 }
