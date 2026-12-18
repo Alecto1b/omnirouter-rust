@@ -12,7 +12,7 @@ delete process.env.INITIAL_PASSWORD;
 const core = await import("../../src/lib/db/core.ts");
 const settingsDb = await import("../../src/lib/db/settings.ts");
 const apiAuth = await import("../../src/shared/utils/apiAuth.ts");
-const { loadHomeSettings } = await import("../../src/app/(dashboard)/home/loadHomeSettings.ts");
+const { loadHomeSettings } = await import("../../src/app/api/settings/home/loadHomeSettings.ts");
 
 test.after(() => {
   core.resetDbInstance();

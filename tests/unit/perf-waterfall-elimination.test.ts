@@ -45,29 +45,16 @@ function allPromiseAllBodies(src: string): string[] {
 }
 
 // ─── A1: Home dashboard render ──────────────────────────────────────────────
-test("A1: home page fetches settings + machineId concurrently (#11396)", () => {
+test("A1: home renders without server settings or machine-id I/O (#11396)", () => {
   const src = readSource("src/app/(dashboard)/home/page.tsx");
-
-  const pair = src.match(/const \[settings, machineId\] = await Promise\.all\(\[([\s\S]*?)\]\);/s);
-  assert.ok(pair, "expected `[settings, machineId] = await Promise.all([...])`");
-  // #14421 (#14060) routes the settings read through loadHomeSettings(), which degrades a
-  // corrupted key_value table to defaults and reads getSettings() by default.
-  assert.match(pair![1], /\bloadHomeSettings\(\)/);
-  assert.match(pair![1], /\bgetMachineId\(\)/);
+  assert.doesNotMatch(src, /getMachineId|loadHomeSettings|getSettings|await /);
+  assert.match(src, /<HomeStatusBanners/);
+  assert.match(src, /<HomePageClient\s*\/>/);
+  // Providers/auth still fail closed. Only the display consumer tolerates corrupt settings.
   assert.match(
-    readSource("src/app/(dashboard)/home/loadHomeSettings.ts"),
+    readSource("src/app/api/settings/home/loadHomeSettings.ts"),
     /load: \(\) => Promise<HomeSettings> = getSettings/
   );
-  // destructuring order must stay (settings → machineId), or values swap
-  assert.ok(pair![1].indexOf("loadHomeSettings()") < pair![1].indexOf("getMachineId()"));
-
-  // both values are still consumed exactly as before the batching
-  assert.match(src, /setupComplete=\{Boolean\(settings\.setupComplete\)\}/);
-  assert.match(src, /machineId=\{machineId\}/);
-
-  // no serial awaits left for these two reads
-  assert.doesNotMatch(src, /await getSettings\(\)\s*;/);
-  assert.doesNotMatch(src, /await getMachineId\(\)\s*;/);
 });
 
 // ─── F1: /api/cache GET ─────────────────────────────────────────────────────

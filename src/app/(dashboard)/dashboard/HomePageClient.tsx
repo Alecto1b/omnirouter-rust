@@ -36,10 +36,6 @@ type VersionInfo = {
   autoUpdateError?: string | null;
 };
 
-type HomePageClientProps = {
-  machineId?: string;
-};
-
 type ProviderSummaryItem = {
   id: string;
   provider: {
@@ -112,7 +108,7 @@ function emptySubscribe() {
   return () => {};
 }
 
-export default function HomePageClient({ machineId }: HomePageClientProps) {
+export default function HomePageClient() {
   const router = useRouter();
   const isElectron = useIsElectron();
   const { openExternal } = useOpenExternal();

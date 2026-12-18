@@ -31,8 +31,9 @@ describe("home page first-run readiness card", () => {
   it("does not hard-redirect incomplete setup to onboarding", () => {
     const source = readHomePage();
     assert.doesNotMatch(source, /redirect\(["']\/dashboard\/onboarding["']\)/);
-    assert.match(source, /FirstRunReadinessCard/);
-    assert.match(source, /setupComplete=\{Boolean\(settings\.setupComplete\)\}/);
+    assert.match(source, /<HomeStatusBanners/);
+    const banners = readFileSync(join(repoRoot, "src/app/(dashboard)/home/HomeStatusBanners.tsx"), "utf8");
+    assert.match(banners, /<FirstRunReadinessCard setupComplete=\{status\.setupComplete\}/);
   });
 
   it("keeps the readiness card dismissable via localStorage", () => {

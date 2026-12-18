@@ -153,7 +153,7 @@ afterEach(() => {
 
 it("renders the dashboard home client without throwing an internal server error", async () => {
   await act(async () => {
-    root.render(<HomePageClient machineId="test-machine" />);
+    root.render(<HomePageClient />);
   });
 
   expect(container.textContent).not.toContain("Internal Server Error");
