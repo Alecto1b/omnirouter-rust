@@ -13,6 +13,8 @@ use futures_util::StreamExt;
 use omniroute_core::types::{ChatCompletionRequest, ProviderConnection, ProviderResponse};
 use serde_json::json;
 use std::convert::Infallible;
+use std::time::Duration;
+use tokio::time::timeout;
 #[path = "dispatch.rs"]
 mod dispatch;
 pub(crate) use dispatch::Dispatch;
@@ -76,25 +78,67 @@ pub(crate) async fn completions(
             "model and messages are required".into(),
         ));
     }
-    let upstream = dispatch::run(&runtime, &headers, &uri, key.as_ref(), &request).await?;
-    match (request.stream, upstream) {
-        (false, ProviderResponse::Json(response)) => Ok(Json(response).into_response()),
-        (true, ProviderResponse::Stream(mut upstream)) => {
-            let out = async_stream::stream! {
-                while let Some(next) = upstream.next().await {
-                    let Ok(event)=next.map_err(|_|()).and_then(|chunk|Event::default().json_data(&chunk).map_err(|_|())) else {
-                        let error=json!({"error":{"message":"Upstream stream interrupted","type":"upstream_error"}});
-                        yield Ok::<_,Infallible>(Event::default().data(error.to_string())); return;
-                    };
-                    yield Ok::<_,Infallible>(event);
-                }
-                yield Ok::<_,Infallible>(Event::default().data("[DONE]"));
-            };
-            Ok(Sse::new(out).into_response())
-        }
-        _ => Err(omniroute_core::error::UpstreamError::Protocol(
-            "upstream response mode mismatch".into(),
-        )
-        .into()),
+    let stream = request.stream;
+    let dispatch =
+        async move { dispatch::run(&runtime, &headers, &uri, key.as_ref(), &request).await };
+    if !stream {
+        let ProviderResponse::Json(response) = dispatch.await? else {
+            return Err(mode_mismatch());
+        };
+        return Ok(Json(response).into_response());
     }
+    stream_response(dispatch).await
+}
+
+fn mode_mismatch() -> AppError {
+    omniroute_core::error::UpstreamError::Protocol("upstream response mode mismatch".into()).into()
+}
+
+async fn stream_response(
+    dispatch: impl Future<Output = Result<ProviderResponse, AppError>> + Send + 'static,
+) -> Result<Response, AppError> {
+    let mut pending = Box::pin(async move {
+        match dispatch.await? {
+            ProviderResponse::Stream(stream) => Ok(stream),
+            ProviderResponse::Json(_) => Err(mode_mismatch()),
+        }
+    });
+    let ready = timeout(Duration::from_secs(1), &mut pending)
+        .await
+        .ok()
+        .transpose()?;
+    let out = async_stream::stream! {
+        let mut upstream = if let Some(stream) = ready {
+            stream
+        } else {
+            loop {
+                yield Ok::<_, Infallible>(Event::default().data(
+                    r#"{"id":"chatcmpl-keepalive","object":"chat.completion.chunk","created":0,"model":"keepalive","choices":[{"index":0,"delta":{},"finish_reason":null}]}"#
+                ));
+                match timeout(Duration::from_millis(1500), &mut pending).await {
+                    Err(_) => continue,
+                    Ok(Ok(stream)) => break stream,
+                    Ok(Err(error)) => {
+                        let body = json!({"error":{"message":"Upstream request failed",
+                            "type":error.error_type(),"code":error.status().as_u16()}});
+                        yield Ok(Event::default().data(body.to_string()));
+                        return;
+                    }
+                }
+            }
+        };
+        while let Some(next) = upstream.next().await {
+            if let Err(e) = &next {
+                tracing::warn!(class = ?e.class(), status = e.client_status().as_u16(), "upstream stream interrupted");
+            }
+            let Some(event) = next.ok().and_then(|chunk| Event::default().json_data(&chunk).ok()) else {
+                let error = json!({"error":{"message":"Upstream stream interrupted","type":"upstream_error"}});
+                yield Ok(Event::default().data(error.to_string()));
+                return;
+            };
+            yield Ok(event);
+        }
+        yield Ok(Event::default().data("[DONE]"));
+    };
+    Ok(Sse::new(out).into_response())
 }

@@ -18,8 +18,10 @@ tokio.workspace = true
 tokio-util.workspace = true
 async-stream.workspace = true
 futures-util.workspace = true
-
-[dev-dependencies]
 chrono.workspace = true
 uuid.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
 crc32fast.workspace = true
+tracing-subscriber.workspace = true

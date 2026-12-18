@@ -83,7 +83,7 @@ impl Db {
             let mode:String=row.get(5)?;let catalog:String=row.get(6)?;
             let unsupported:bool=row.get(7)?;
             let unsupported=unsupported || !matches!(mode.as_str(),"all"|"restricted") || !matches!(catalog.as_str(),"all"|"models"|"combos")
-                || scopes.iter().any(|s|s!="manage" && s!="admin");
+                || scopes.iter().any(|s|!matches!(s.as_str(),"manage"|"admin"|"self:usage"));
             Ok(KeyPolicy {id,scopes,models:string_list(row.get(1)?,"api_keys")?,blocked:string_list(row.get(2)?,"api_keys")?,
                 endpoints:string_list(row.get(3)?,"api_keys")?,connections:string_list(row.get(4)?,"api_keys")?,
                 restricted:mode=="restricted",catalog_models:catalog!="combos",unsupported})

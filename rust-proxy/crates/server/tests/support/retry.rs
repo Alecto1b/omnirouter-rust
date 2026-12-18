@@ -173,3 +173,43 @@ async fn rate_limit_keeps_scope_and_only_uses_an_explicit_independent_fallback()
         assert_eq!(alternate.calls.lock().unwrap().len(), 1);
     }
 }
+struct FirstAccountLimited(Mutex<Vec<String>>);
+#[async_trait]
+impl ProviderExecutor for FirstAccountLimited {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Codex
+    }
+    fn models(&self) -> Vec<ModelInfo> {
+        vec![]
+    }
+    async fn execute(
+        &self,
+        c: &ProviderConnection,
+        model: &str,
+        _: &ChatCompletionRequest,
+    ) -> Result<ProviderResponse, UpstreamError> {
+        self.0.lock().unwrap().push(c.id.clone());
+        if c.id == "cx-1" {
+            return Err(UpstreamError::http(429, "synthetic limit"));
+        }
+        Ok(ProviderResponse::Json(serde_json::from_value(json!({"id":"test","object":"chat.completion","created":1,"model":model,"choices":[]})).unwrap()))
+    }
+    async fn refresh(&self, _: &ProviderConnection) -> Result<RefreshedTokens, UpstreamError> {
+        Err(UpstreamError::Refresh("unused".into()))
+    }
+}
+#[tokio::test]
+async fn a_limited_account_fails_over_to_the_next_account_and_stays_parked() {
+    let f = Fixture::node(false);
+    f.sql("INSERT INTO provider_connections(id,provider,is_active,access_token,priority,created_at,updated_at) VALUES('cx-2','codex',1,'another-synthetic',1,'2030','2030');
+           INSERT INTO key_value VALUES('syncedAvailableModels','codex:cx-2','[{\"id\":\"safe-synced\"}]');");
+    let exec = Arc::new(FirstAccountLimited(Mutex::new(vec![])));
+    let app = router(f.state(vec![exec.clone()]));
+    let path = "/api/v1/chat/completions";
+    let token = "fixture-local-caller";
+    for _ in 0..2 {
+        let (s, v) = call_json(&app, path, "POST", token, body("cx/safe-synced")).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    assert_eq!(*exec.0.lock().unwrap(), vec!["cx-1", "cx-2", "cx-2"]);
+}

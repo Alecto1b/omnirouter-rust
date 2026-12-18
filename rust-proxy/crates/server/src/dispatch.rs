@@ -1,13 +1,18 @@
 use super::*;
 use crate::{auth, catalog};
 use omniroute_core::error::UpstreamError;
+use omniroute_core::types::{ProviderConnection, ProviderExecutor, ProviderKind};
 use omniroute_storage::KeyPolicy;
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, Weak,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
+
+const REFRESH_LEAD: Duration = Duration::from_secs(5 * 60);
+const AUTH_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(crate) struct Dispatch {
@@ -26,15 +31,23 @@ impl Dispatch {
         Ok(lock)
     }
 }
+
+struct Route {
+    kind: ProviderKind,
+    upstream_model: String,
+    /// Best-priority group first (rotated), then the remaining accounts by priority.
+    connection_ids: Vec<String>,
+}
+
 async fn resolve(
     runtime: &Runtime,
     key: Option<&KeyPolicy>,
     request: &ChatCompletionRequest,
-) -> Result<Grant, AppError> {
+) -> Result<Route, AppError> {
     if let Some(k) = key {
         let (alias, canonical, raw) = match request.model.split_once('/') {
             Some((prefix, id)) => {
-                let k = omniroute_core::types::ProviderKind::from_model_prefix(prefix);
+                let k = ProviderKind::from_model_prefix(prefix);
                 let canonical = if prefix == "agy" {
                     prefix
                 } else {
@@ -85,32 +98,126 @@ async fn resolve(
         }
         .into());
     }
-    let best = e
-        .connection_ids
-        .iter()
-        .map(|(_, p)| *p)
-        .min()
-        .ok_or(AppError::NoAvailableAccount(kind))?;
-    let group: Vec<_> = e
-        .connection_ids
-        .iter()
-        .filter(|(_, p)| *p == best)
-        .collect();
-    let index = (runtime.dispatch.rotation.fetch_add(1, Ordering::Relaxed) as usize) % group.len();
-    let connection = runtime
-        .app
-        .db
-        .connection(kind, &group[index].0)
-        .await?
-        .ok_or(AppError::NoAvailableAccount(kind))?;
-    Ok(Grant {
-        connection,
+    let mut ids = e.connection_ids;
+    ids.sort_by_key(|(_, p)| *p);
+    let best = ids.first().ok_or(AppError::NoAvailableAccount(kind))?.1;
+    let group = ids.iter().take_while(|(_, p)| *p == best).count();
+    let offset = (runtime.dispatch.rotation.fetch_add(1, Ordering::Relaxed) as usize) % group;
+    ids[..group].rotate_left(offset);
+    Ok(Route {
+        kind,
         upstream_model: e.raw,
+        connection_ids: ids.into_iter().map(|(id, _)| id).collect(),
     })
 }
-fn is_401(result: &Result<ProviderResponse, UpstreamError>) -> bool {
-    matches!(result, Err(UpstreamError::Http { status: 401, .. }))
+
+fn until(after: Duration) -> chrono::DateTime<chrono::Utc> {
+    let now = chrono::Utc::now();
+    chrono::TimeDelta::from_std(after)
+        .ok()
+        .and_then(|d| now.checked_add_signed(d))
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
 }
+
+enum Next {
+    Done,
+    /// Try another account; optionally park this one for a while.
+    Failover(Option<(Duration, &'static str)>),
+}
+fn classify(result: &Result<ProviderResponse, AppError>) -> Next {
+    let Err(AppError::Upstream(e)) = result else {
+        return Next::Done;
+    };
+    match e {
+        UpstreamError::Http {
+            status: 402,
+            retry_after,
+            ..
+        } => Next::Failover(Some((
+            retry_after.unwrap_or(Duration::from_secs(3600)),
+            "quota",
+        ))),
+        UpstreamError::Http {
+            status: 429,
+            retry_after,
+            ..
+        } => Next::Failover(Some((
+            retry_after.unwrap_or(Duration::from_secs(60)),
+            "rate_limit",
+        ))),
+        UpstreamError::Http {
+            status: 401 | 403, ..
+        }
+        | UpstreamError::Refresh(_) => Next::Failover(Some((AUTH_FAILURE_COOLDOWN, "auth"))),
+        UpstreamError::Http { status, .. } if *status >= 500 => Next::Failover(None),
+        UpstreamError::Transport(_) => Next::Failover(None),
+        _ => Next::Done,
+    }
+}
+fn is_limit(result: &Result<ProviderResponse, AppError>) -> bool {
+    matches!(
+        result,
+        Err(AppError::Upstream(UpstreamError::Http {
+            status: 402 | 429,
+            ..
+        }))
+    )
+}
+
+async fn across_accounts(
+    runtime: &Runtime,
+    headers: &HeaderMap,
+    key: Option<&KeyPolicy>,
+    request: &ChatCompletionRequest,
+    route: Route,
+) -> Result<ProviderResponse, AppError> {
+    let mut last = Err(AppError::NoAvailableAccount(route.kind));
+    let mut all_limited = true;
+    let mut cooldown = None;
+    for id in &route.connection_ids {
+        let Some(connection) = runtime.app.db.connection(route.kind, id).await? else {
+            continue;
+        };
+        let grant = Grant {
+            connection,
+            upstream_model: route.upstream_model.clone(),
+        };
+        let started = std::time::Instant::now();
+        let result = attempt(runtime, headers, key, request, grant).await;
+        if let Err(AppError::Upstream(e)) = &result {
+            tracing::warn!(provider = route.kind.as_str(), status = e.client_status().as_u16(), class = ?e.class(), elapsed_ms = started.elapsed().as_millis(), "upstream attempt failed");
+        }
+        let Next::Failover(park) = classify(&result) else {
+            return result;
+        };
+        all_limited &= is_limit(&result);
+        if let Some((after, reason)) = park {
+            let after = after.max(Duration::from_secs(1));
+            runtime
+                .app
+                .db
+                .mark_rate_limited(id, until(after), reason)
+                .await?;
+            if is_limit(&result) {
+                cooldown = Some((id.clone(), after));
+            }
+        }
+        last = result;
+    }
+    if all_limited
+        && is_limit(&last)
+        && let Some((id, after)) = cooldown
+        && let Err(AppError::Upstream(UpstreamError::Http { status, .. })) = &last
+    {
+        runtime
+            .app
+            .db
+            .set_provider_cooldown(route.kind, &id, until(after), *status)
+            .await?;
+    }
+    last
+}
+
 pub(super) async fn run(
     runtime: &Runtime,
     headers: &HeaderMap,
@@ -118,23 +225,24 @@ pub(super) async fn run(
     key: Option<&KeyPolicy>,
     request: &ChatCompletionRequest,
 ) -> Result<ProviderResponse, AppError> {
-    let production = runtime.admission.is_none();
-    let found = if let Some(a) = &runtime.admission {
-        a.authorize(headers, uri, request).await
-    } else {
-        resolve(runtime, key, request).await
-    };
-    let (base_kind, raw, result) = match found {
-        Ok(g) => {
-            let k = g.connection.provider;
-            let raw = g.upstream_model.clone();
-            (k, raw, attempt(runtime, headers, key, request, g).await)
+    if let Some(a) = &runtime.admission {
+        let grant = a.authorize(headers, uri, request).await?;
+        return attempt(runtime, headers, key, request, grant).await;
+    }
+    let (base_kind, raw, result) = match resolve(runtime, key, request).await {
+        Ok(route) => {
+            let (k, raw) = (route.kind, route.upstream_model.clone());
+            (
+                k,
+                raw,
+                across_accounts(runtime, headers, key, request, route).await,
+            )
         }
         Err(
             e @ AppError::Upstream(UpstreamError::Http {
                 status: 402 | 429, ..
             }),
-        ) if production => {
+        ) => {
             let Some((k, raw)) = omniroute_routing::split_model(&request.model) else {
                 return Err(e);
             };
@@ -142,15 +250,7 @@ pub(super) async fn run(
         }
         Err(e) => return Err(e),
     };
-    if !production
-        || !matches!(
-            &result,
-            Err(AppError::Upstream(UpstreamError::Http {
-                status: 402 | 429,
-                ..
-            }))
-        )
-    {
+    if !is_limit(&result) {
         return result;
     }
     // No retry after a returned Stream. One explicit cross-service fallback at most.
@@ -174,17 +274,61 @@ pub(super) async fn run(
         }
         let mut alternate = request.clone();
         alternate.model = format!("{}/{raw}", next.as_str());
-        let grant = match resolve(runtime, fresh.as_ref(), &alternate).await {
-            Ok(g) if g.connection.provider == next => g,
+        let route = match resolve(runtime, fresh.as_ref(), &alternate).await {
+            Ok(r) if r.kind == next => r,
             Err(
                 AppError::Forbidden | AppError::ModelNotFound(_) | AppError::NoAvailableAccount(_),
             ) => continue,
             _ => return result,
         };
-        return attempt(runtime, headers, fresh.as_ref(), &alternate, grant).await;
+        return across_accounts(runtime, headers, fresh.as_ref(), &alternate, route).await;
     }
     result
 }
+
+fn expiring(c: &ProviderConnection) -> bool {
+    c.refresh_token.is_some()
+        && c.expires_at.is_some_and(|at| {
+            at - chrono::Utc::now() < chrono::TimeDelta::from_std(REFRESH_LEAD).unwrap_or_default()
+        })
+}
+
+/// Single-flight refresh with compare-and-set: only the holder whose credentials
+/// still match the stored row calls the issuer; everyone else reuses its result.
+async fn refresh(
+    runtime: &Runtime,
+    executor: &Arc<dyn ProviderExecutor>,
+    stale: &ProviderConnection,
+) -> Result<ProviderConnection, AppError> {
+    let kind = stale.provider;
+    let lock = runtime.dispatch.refresh_lock(&stale.id)?;
+    let _hold = lock.lock().await;
+    let latest = runtime
+        .app
+        .db
+        .connection(kind, &stale.id)
+        .await?
+        .ok_or(AppError::NoAvailableAccount(kind))?;
+    if latest.access_token == stale.access_token && latest.refresh_token == stale.refresh_token {
+        if !runtime.app.db.can_store_credentials() {
+            return Err(AppError::NotReady);
+        }
+        let tokens = executor.refresh(&latest).await?;
+        if !runtime.app.db.save_refreshed(&latest, &tokens).await? {
+            tracing::warn!(
+                provider = kind.as_str(),
+                "refreshed token lost compare-and-set"
+            );
+        }
+    }
+    runtime
+        .app
+        .db
+        .connection(kind, &stale.id)
+        .await?
+        .ok_or(AppError::NoAvailableAccount(kind))
+}
+
 async fn attempt(
     runtime: &Runtime,
     headers: &HeaderMap,
@@ -193,6 +337,7 @@ async fn attempt(
     grant: Grant,
 ) -> Result<ProviderResponse, AppError> {
     let production = runtime.admission.is_none();
+    let may_refresh = production && runtime.app.config.token_refresh;
     if grant.upstream_model.trim().is_empty() || !grant.connection.is_active {
         return Err(AppError::Unauthorized);
     }
@@ -204,74 +349,33 @@ async fn attempt(
         .providers
         .get(kind)
         .ok_or(AppError::NoAvailableAccount(kind))?;
-    let mut result = executor
-        .execute(&grant.connection, &upstream, request)
-        .await;
-    if production && grant.connection.refresh_token.is_some() && is_401(&result) {
-        let lock = runtime.dispatch.refresh_lock(&id)?;
-        {
-            let _hold = lock.lock().await;
-            let latest = runtime
-                .app
-                .db
-                .connection(kind, &id)
-                .await?
-                .ok_or(AppError::NoAvailableAccount(kind))?;
-            if latest.access_token == grant.connection.access_token
-                && latest.refresh_token == grant.connection.refresh_token
-            {
-                if !runtime.app.db.can_store_credentials() {
-                    return Err(AppError::NotReady);
-                }
-                let tokens = executor.refresh(&latest).await?;
-                runtime.app.db.save_refreshed(&latest, &tokens).await?;
-            }
-        }
-        // Re-read account and authorisation. The retry remains pinned to the failed
-        // connection, not a different user/lease that appeared while refresh ran.
-        let fresh_key = auth::client(runtime, headers, "chat").await?;
-        if fresh_key.as_ref().map(|p| &p.id) != key.map(|p| &p.id) {
-            return Err(AppError::Unauthorized);
-        }
-        let eligible = catalog::entries(runtime, fresh_key.as_ref(), true, true)
-            .await?
-            .into_iter()
-            .any(|e| {
-                e.kind == Some(kind)
-                    && e.raw == upstream
-                    && e.connection_ids.iter().any(|(v, _)| v == &id)
-            });
-        if !eligible {
-            return Err(AppError::Forbidden);
-        }
-        let fresh = runtime
-            .app
-            .db
-            .connection(kind, &id)
-            .await?
-            .ok_or(AppError::NoAvailableAccount(kind))?;
-        result = executor.execute(&fresh, &upstream, request).await;
+    let connection = if may_refresh && expiring(&grant.connection) {
+        refresh(runtime, executor, &grant.connection).await?
+    } else {
+        grant.connection
+    };
+    let result = executor.execute(&connection, &upstream, request).await;
+    let unauthorized = matches!(&result, Err(UpstreamError::Http { status: 401, .. }));
+    if !(may_refresh && connection.refresh_token.is_some() && unauthorized) {
+        return Ok(result?);
     }
-    if production
-        && let Err(UpstreamError::Http {
-            status: status @ (402 | 429),
-            retry_after,
-            ..
-        }) = &result
-    {
-        let duration = retry_after
-            .unwrap_or(std::time::Duration::from_secs(60))
-            .max(std::time::Duration::from_secs(1));
-        let now = chrono::Utc::now();
-        let until = chrono::TimeDelta::from_std(duration)
-            .ok()
-            .and_then(|d| now.checked_add_signed(d))
-            .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
-        runtime
-            .app
-            .db
-            .set_provider_cooldown(kind, &id, until, *status)
-            .await?;
+    let fresh = refresh(runtime, executor, &connection).await?;
+    // Re-read authorisation. The retry remains pinned to the failed connection,
+    // not a different user/lease that appeared while refresh ran.
+    let fresh_key = auth::client(runtime, headers, "chat").await?;
+    if fresh_key.as_ref().map(|p| &p.id) != key.map(|p| &p.id) {
+        return Err(AppError::Unauthorized);
     }
-    Ok(result?)
+    let eligible = catalog::entries(runtime, fresh_key.as_ref(), true, true)
+        .await?
+        .into_iter()
+        .any(|e| {
+            e.kind == Some(kind)
+                && e.raw == upstream
+                && e.connection_ids.iter().any(|(v, _)| v == &id)
+        });
+    if !eligible {
+        return Err(AppError::Forbidden);
+    }
+    Ok(executor.execute(&fresh, &upstream, request).await?)
 }

@@ -1,4 +1,4 @@
-use super::fixture::auth;
+use super::transport::auth;
 use crate::native;
 use omniroute_core::{error::UpstreamError, types::ProviderConnection};
 

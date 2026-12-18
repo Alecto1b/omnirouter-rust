@@ -49,7 +49,15 @@ fn build(app: AppState, admission: Option<Arc<dyn chat::ChatAdmission>>) -> Rout
         .route("/api/v1/models", models)
         .route("/v1/chat/completions", post(chat::completions))
         .route("/api/v1/chat/completions", post(chat::completions))
-        .layer(TraceLayer::new_for_http().make_span_with(|req:&axum::extract::Request|tracing::info_span!("http_request",method=%req.method(),path=%req.uri().path())))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &axum::extract::Request| {
+                let route = req
+                    .extensions()
+                    .get::<axum::extract::MatchedPath>()
+                    .map(|p| p.as_str());
+                tracing::info_span!("http_request", route)
+            }),
+        )
         .with_state(Runtime {
             app,
             admission,

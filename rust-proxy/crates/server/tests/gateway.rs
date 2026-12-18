@@ -68,6 +68,7 @@ impl Fixture {
                 },
                 codex_client_version: None,
                 quota_guard_interval: Duration::from_secs(120),
+                token_refresh: true,
             }),
             db: self.db.clone(),
             providers: Arc::new(ProviderRegistry::new(providers)),
@@ -318,6 +319,73 @@ async fn configured_routes_have_public_probe_but_no_unguarded_catalog_or_managem
             StatusCode::FORBIDDEN
         );
     }
+}
+
+#[tokio::test]
+async fn slow_dispatch_keeps_stream_alive_then_reports_failure_or_cancels() {
+    use futures_util::StreamExt;
+    use tokio::time::{Duration, timeout};
+
+    let fixture = Fixture::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/mock/chat", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let (tx, mut requests) = tokio::sync::mpsc::channel(2);
+    let upstream = Router::new().route(
+        "/mock/chat",
+        post(move || {
+            let tx = tx.clone();
+            async move {
+                let (release, wait) = tokio::sync::oneshot::channel::<()>();
+                tx.send(release).await.unwrap();
+                let _ = wait.await;
+                (StatusCode::FORBIDDEN, "private-fixture")
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let app = router_with_admission(
+        fixture.state(vec![Arc::new(
+            OpenAiCompatibleProvider::new(endpoint).unwrap(),
+        )]),
+        Arc::new(FixtureAdmission(fixture.db.clone())),
+    );
+    for cancel in [false, true] {
+        let response = timeout(
+            Duration::from_secs(4),
+            app.clone().oneshot(request(
+                "POST",
+                "/v1/chat/completions",
+                prompt(true),
+                "fixture-caller",
+            )),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut release = requests.recv().await.unwrap();
+        let mut body = response.into_body().into_data_stream();
+        let first = body.next().await.unwrap().unwrap();
+        assert!(
+            std::str::from_utf8(&first)
+                .unwrap()
+                .contains("chatcmpl-keepalive")
+        );
+        if cancel {
+            drop(body);
+            timeout(Duration::from_secs(3), release.closed())
+                .await
+                .unwrap();
+            continue;
+        }
+        release.send(()).unwrap();
+        let error = body.next().await.unwrap().unwrap();
+        let text = std::str::from_utf8(&error).unwrap();
+        assert!(text.contains("403") && !text.contains("private-fixture"));
+        assert!(body.next().await.is_none());
+    }
+    task.abort();
 }
 
 #[tokio::test]

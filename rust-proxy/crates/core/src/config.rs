@@ -45,7 +45,11 @@ pub struct Config {
     pub catalog_prefix: String,
     pub kiro_429: Kiro429Policy,
     pub codex_client_version: Option<String>,
+    /// Zero disables the Kiro quota guard.
     pub quota_guard_interval: Duration,
+    /// Off only for a side-by-side test against a copied DB, so rotating refresh
+    /// tokens are never consumed by a second process.
+    pub token_refresh: bool,
 }
 
 struct Source(HashMap<String, String>);
@@ -119,6 +123,9 @@ impl Config {
                 "KIRO_QUOTA_GUARD_INTERVAL_SECS",
                 DEFAULT_QUOTA_GUARD_INTERVAL_SECS,
             )?),
+            token_refresh: source
+                .get("OMNIROUTE_TOKEN_REFRESH")
+                .is_none_or(|v| !matches!(v.trim(), "false" | "0" | "no" | "off")),
             data_dir,
         })
     }

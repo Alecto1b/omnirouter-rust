@@ -74,12 +74,69 @@ pub(crate) fn http_error(r: &reqwest::Response) -> UpstreamError {
         retry_after,
     }
 }
+pub(crate) async fn rejected(
+    r: reqwest::Response,
+    provider: ProviderKind,
+) -> (UpstreamError, String) {
+    let mut err = http_error(&r);
+    let body = bounded_text(r, 8 * 1024).await;
+    if let UpstreamError::Http { retry_after, .. } = &mut err
+        && retry_after.is_none()
+    {
+        *retry_after = body_retry_after(&body);
+    }
+    tracing::warn!(
+        provider = provider.as_str(),
+        status = err.client_status().as_u16(),
+        class = ?err.class(),
+        "upstream rejected request"
+    );
+    (err, body)
+}
+async fn bounded_text(mut r: reqwest::Response, limit: usize) -> String {
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = r.chunk().await {
+        bytes.extend_from_slice(&chunk[..chunk.len().min(limit - bytes.len())]);
+        if bytes.len() >= limit {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+/// Google `RetryInfo.retryDelay` ("26s", "1.5s", "500ms") and `quotaResetDelay`.
+fn body_retry_after(body: &str) -> Option<Duration> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    v.pointer("/error/details")?
+        .as_array()?
+        .iter()
+        .find_map(|d| {
+            d.get("retryDelay")
+                .or_else(|| d.pointer("/metadata/quotaResetDelay"))
+                .and_then(Value::as_str)
+                .and_then(google_duration)
+        })
+}
+fn google_duration(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    let (n, scale) = if let Some(ms) = s.strip_suffix("ms") {
+        (ms, 0.001)
+    } else {
+        (s.strip_suffix('s')?, 1.0)
+    };
+    let secs = n
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)?
+        * scale;
+    Some(Duration::from_secs_f64(secs.min(86_400.0)))
+}
 pub(crate) async fn response(
     r: reqwest::RequestBuilder,
+    provider: ProviderKind,
 ) -> Result<reqwest::Response, UpstreamError> {
     let r = r.send().await?;
     if !r.status().is_success() {
-        return Err(http_error(&r));
+        return Err(rejected(r, provider).await.0);
     }
     Ok(r)
 }
@@ -102,12 +159,17 @@ pub(crate) fn form(fields: &[(&str, &str)]) -> String {
     tmp.query().unwrap_or_default().to_owned()
 }
 pub(crate) async fn refreshed(
+    provider: ProviderKind,
     builder: reqwest::RequestBuilder,
 ) -> Result<RefreshedTokens, UpstreamError> {
     // This is a single use grant; never retry it automatically.
     let r = builder.header("accept", "application/json").send().await?;
     if !r.status().is_success() {
-        return Err(http_error(&r));
+        let status = r.status().as_u16();
+        tracing::warn!(provider = provider.as_str(), status, class = ?UpstreamClass::from_status(status), "token refresh rejected");
+        return Err(UpstreamError::Refresh(format!(
+            "token endpoint returned HTTP {status}"
+        )));
     }
     let v = limited_json(r, 64 * 1024).await?;
     let get = |snake: &str, camel: &str| {
@@ -208,7 +270,7 @@ impl Chunks {
             created: Utc::now().timestamp(),
             seen_start: false,
             usage: None,
-            emit_usage: !req.stream || req.stream_options.as_ref().is_some_and(|o| o.include_usage),
+            emit_usage: !req.stream || req.stream_options.as_ref().is_none_or(|o| o.include_usage),
             ended: false,
         }
     }
@@ -322,7 +384,7 @@ pub(crate) fn sse(
         .and_then(|v| v.split(';').next())
         .unwrap_or("")
         .trim();
-    if !mime.eq_ignore_ascii_case("text/event-stream") {
+    if !mime.is_empty() && !mime.eq_ignore_ascii_case("text/event-stream") {
         return Err(protocol("expected upstream event stream"));
     }
     Ok(Box::pin(async_stream::try_stream! {
@@ -345,7 +407,14 @@ pub(crate) async fn deliver(
     mut stream: ChunkStream,
 ) -> Result<ProviderResponse, UpstreamError> {
     if req.stream {
-        return Ok(ProviderResponse::Stream(stream));
+        // Upstream failures before the first chunk stay retryable on another account.
+        let first = match stream.next().await {
+            Some(first) => first?,
+            None => return Err(protocol("empty upstream response")),
+        };
+        return Ok(ProviderResponse::Stream(Box::pin(
+            futures_util::stream::once(async move { Ok(first) }).chain(stream),
+        )));
     }
     let mut text = String::new();
     let mut summary = String::new();
@@ -432,6 +501,7 @@ pub(crate) async fn deliver(
     }))
 }
 
+#[cfg(test)]
 pub(crate) fn assert_fixture_origin(raw: &str) {
     let url = reqwest::Url::parse(raw).expect("fixture origin");
     assert!(

@@ -1,0 +1,22 @@
+[Unit]
+Description=OmniRoute AI proxy router (Rust)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=60
+TimeoutStartSec=30
+ExecStart=%h/.omniroute/bin/omniroute-rust
+Restart=on-failure
+RestartSec=2
+EnvironmentFile=-%h/.omniroute/.env
+Environment=RUST_PROXY_HOST=127.0.0.1
+Environment=RUST_PROXY_PORT=20128
+Environment=RUST_LOG=info
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

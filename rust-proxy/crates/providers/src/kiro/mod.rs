@@ -1,30 +1,65 @@
-//! Subscription-native credentials are not a general-purpose proxy API.
-//! Public constructors are deliberately unavailable for inference or refresh.
-#[cfg(test)]
-mod fixture;
 pub use omniroute_translator::kiro_eventstream as eventstream;
-#[cfg(test)]
 mod quota;
-#[cfg(test)]
 mod request;
 pub mod thinking;
-/// No native programmatic quota surface is enabled. Never poll, deactivate
-/// stored accounts, or send an OAuth token as a side effect of service startup.
+mod transport;
+pub use transport::KiroProvider;
+
+use omniroute_core::types::ProviderKind;
+use omniroute_storage::Db;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+const ACCOUNT_SPACING: Duration = Duration::from_millis(1500);
+
+/// Periodically disables active Kiro accounts whose credits are confirmed
+/// exhausted (or whose usage endpoint answers 402). A zero interval disables it.
 pub async fn run_quota_guard(
-    _client: reqwest::Client,
-    _db: omniroute_storage::Db,
-    _interval: std::time::Duration,
-    _shutdown: tokio_util::sync::CancellationToken,
+    client: reqwest::Client,
+    db: Db,
+    interval: Duration,
+    shutdown: CancellationToken,
 ) {
-}
-pub struct KiroProvider;
-impl KiroProvider {
-    pub fn new(_client: reqwest::Client, _policy: omniroute_core::config::Kiro429Policy) -> Self {
-        Self
+    if interval.is_zero() {
+        return;
     }
-    #[cfg(test)]
-    pub(crate) fn fixture(client: reqwest::Client, origin: &str) -> fixture::Transport {
-        fixture::Transport::fixture(client, origin)
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(interval) => {}
+        }
+        sweep(&client, &db, &shutdown).await;
     }
 }
-crate::restricted::executor!(KiroProvider, Kiro);
+
+async fn sweep(client: &reqwest::Client, db: &Db, shutdown: &CancellationToken) {
+    let accounts = match db.active_connections(ProviderKind::Kiro).await {
+        Ok(a) => a,
+        Err(_) => {
+            tracing::warn!("Kiro quota guard could not list accounts");
+            return;
+        }
+    };
+    for (i, c) in accounts.iter().enumerate() {
+        if i > 0 {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(ACCOUNT_SPACING) => {}
+            }
+        }
+        match transport::check_quota(client, c).await {
+            Ok(true) => match db.set_active(&c.id, false).await {
+                Ok(()) => {
+                    tracing::warn!("Kiro credits exhausted, account disabled")
+                }
+                Err(_) => {
+                    tracing::warn!("Kiro quota guard could not disable account")
+                }
+            },
+            Ok(false) => {}
+            Err(e) => {
+                tracing::debug!(class = ?e.class(), status = e.client_status().as_u16(), "Kiro quota check skipped")
+            }
+        }
+    }
+}

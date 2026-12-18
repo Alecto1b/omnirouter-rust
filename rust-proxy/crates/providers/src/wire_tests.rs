@@ -151,7 +151,11 @@ fn responses() -> Vec<Value> {
 }
 #[tokio::test]
 async fn codex_translates_http_both_directions_json_and_stream_without_duplicates() {
-    let (url, seen) = listener(vec![Reply::sse(&responses()), Reply::sse(&responses())]);
+    let untyped = Reply {
+        mime: "",
+        ..Reply::sse(&responses())
+    };
+    let (url, seen) = listener(vec![Reply::sse(&responses()), untyped]);
     let p = CodexProvider::fixture(client(), &url);
     let c = conn(p.kind());
     let mut req = prompt();
@@ -181,9 +185,6 @@ async fn codex_translates_http_both_directions_json_and_stream_without_duplicate
     assert!(b.get("baseUrl").is_none());
     assert_eq!(b["instructions"], "be brief");
     req.stream = true;
-    req.stream_options = Some(StreamOptions {
-        include_usage: true,
-    });
     let ProviderResponse::Stream(s) = p.execute(&c, "gpt-fixture", &req).await.unwrap() else {
         panic!()
     };
@@ -202,6 +203,67 @@ async fn codex_translates_http_both_directions_json_and_stream_without_duplicate
         1
     );
     assert_eq!(got[0].choices[0].delta.role, Some(Role::Assistant));
+}
+#[tokio::test]
+async fn codex_cache_prefers_explicit_key_then_session_then_conversation() {
+    let cases = [
+        (json!({"prompt_cache_key":"key","session_id":"s"}), "key"),
+        (json!({"session_id":" s ","conversation_id":"c"}), "s"),
+        (json!({"conversation_id":"c"}), "c"),
+        (json!({"session_id":"invalid\nvalue"}), "fixture-tenant"),
+    ];
+    let (url, seen) = listener(cases.iter().map(|_| Reply::sse(&responses())).collect());
+    let provider = CodexProvider::fixture(client(), &url);
+    for (extra, expected) in cases {
+        let mut request = prompt();
+        request.extra.extend(extra.as_object().unwrap().clone());
+        provider
+            .execute(&conn(provider.kind()), "fixture", &request)
+            .await
+            .unwrap();
+        let body = take(&seen).json();
+        assert_eq!(body["prompt_cache_key"], expected);
+        assert!(body.get("session_id").is_none() && body.get("conversation_id").is_none());
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_keep_status_without_provider_or_oauth_payloads() {
+    #[derive(Clone, Default)]
+    struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    let (url, _seen) = listener(vec![
+        Reply::status(403, ""),
+        Reply::sse(&[
+            json!({"type":"response.failed","error":{"message":"fixture-private-error quota"}}),
+        ]),
+        Reply::status(401, ""),
+    ]);
+    let provider = CodexProvider::fixture(client(), &url);
+    let connection = conn(provider.kind());
+    for status in [403, 429] {
+        let result = provider.execute(&connection, "fixture", &prompt()).await;
+        assert_eq!(result.err().unwrap().client_status().as_u16(), status);
+    }
+    assert!(provider.refresh(&connection).await.is_err());
+    let captured = logs.0.lock().unwrap();
+    let output = std::str::from_utf8(&captured).unwrap();
+    assert!(output.contains("403") && output.contains("401"));
+    assert!(!output.contains("fixture-"));
 }
 #[tokio::test]
 async fn codex_rejects_truncated_and_failed_stream_without_sending_error_body() {
@@ -308,6 +370,7 @@ async fn kiro_bounded_retry_and_scope_bound_public_history() {
         aws(),
         aws(),
         Reply::status(429, "Retry-After: 42\r\n"),
+        Reply::status(429, "Retry-After: 42\r\n"),
     ]);
     let p = KiroProvider::fixture(client(), &url);
     let c = conn(p.kind());
@@ -351,7 +414,11 @@ async fn kiro_bounded_retry_and_scope_bound_public_history() {
     let e = p.execute(&c, "m", &req).await.err().unwrap();
     assert_eq!(e.client_status().as_u16(), 429);
     assert_eq!(e.retry_after(), Some(Duration::from_secs(42)));
-    take(&seen);
+    let (a, b) = (take(&seen), take(&seen));
+    assert_ne!(
+        a.headers["amz-sdk-invocation-id"],
+        b.headers["amz-sdk-invocation-id"]
+    );
 }
 #[tokio::test]
 async fn kiro_corrupt_crc_and_missing_terminal_never_succeed() {
@@ -392,7 +459,7 @@ async fn kiro_quota_guard_distinguishes_missing_usage_transient_failure_and_paym
 #[tokio::test]
 async fn cloud_code_envelope_and_native_function_are_preserved_without_private_parts() {
     let reply = Reply::sse(&[
-        json!({"response":{"candidates":[{"content":{"parts":[{"thought":true,"text":"not visible"},{"text":"visible"},{"functionCall":{"name":"lookup","args":{"city":"Banjarmasin"}}}]},"finishReason":"STOP"}],
+        json!({"response":{"candidates":[{"content":{"parts":[{"thought":true,"text":"thought"},{"text":"visible"},{"functionCall":{"name":"lookup","args":{"city":"Banjarmasin"}}}]},"finishReason":"STOP"}],
         "usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"thoughtsTokenCount":1,"totalTokenCount":7}}}),
     ]);
     let (url, seen) = listener(vec![reply]);
@@ -405,7 +472,7 @@ async fn cloud_code_envelope_and_native_function_are_preserved_without_private_p
     };
     let ch = &r.choices[0];
     assert_eq!(ch.message.content.as_deref(), Some("visible"));
-    assert!(ch.message.reasoning_content.is_none());
+    assert_eq!(ch.message.reasoning_content.as_deref(), Some("thought"));
     assert_eq!(ch.finish_reason, Some(FinishReason::ToolCalls));
     assert_eq!(
         ch.message.tool_calls.as_ref().unwrap()[0].function.name,
@@ -414,12 +481,14 @@ async fn cloud_code_envelope_and_native_function_are_preserved_without_private_p
     assert_eq!(r.usage.unwrap().completion_tokens, 3);
     let w = take(&seen);
     assert_eq!(w.path, "/v1internal:streamGenerateContent?alt=sse");
+    assert!(!w.headers.contains_key("x-goog-user-project"));
     let b = w.json();
     assert_eq!(b["project"], "fixture-project");
     assert_eq!(
-        b["request"]["systemInstruction"]["parts"][0]["text"],
-        "be brief"
+        b.pointer("/request/contents/0/parts/0/text"),
+        Some(&json!("be brief"))
     );
+    assert_eq!(b["request"]["systemInstruction"]["role"], "system");
     assert_eq!(
         b.pointer("/request/tools/0/functionDeclarations/0/parameters/properties/city/type"),
         Some(&json!("string"))
@@ -431,7 +500,7 @@ async fn cloud_code_envelope_and_native_function_are_preserved_without_private_p
 }
 
 #[tokio::test]
-async fn public_summary_is_opt_in_and_raw_reasoning_is_never_forwarded() {
+async fn reasoning_summary_is_requested_with_effort_and_forwarded() {
     let events = [
         json!({"type":"response.reasoning_text.delta","delta":"private fixture"}),
         json!({"type":"response.reasoning_summary_text.delta","delta":"public summary"}),
@@ -441,8 +510,8 @@ async fn public_summary_is_opt_in_and_raw_reasoning_is_never_forwarded() {
     let (url, seen) = listener(vec![Reply::sse(&events), Reply::sse(&events)]);
     let p = CodexProvider::fixture(client(), &url);
     let mut req = prompt();
-    for wanted in [false, true] {
-        req.include_thoughts = Some(wanted);
+    for effort in [None, Some(ReasoningEffort::Low)] {
+        req.reasoning_effort = effort;
         let ProviderResponse::Json(r) = p.execute(&conn(p.kind()), "fixture", &req).await.unwrap()
         else {
             panic!()
@@ -450,24 +519,26 @@ async fn public_summary_is_opt_in_and_raw_reasoning_is_never_forwarded() {
         assert_eq!(r.choices[0].message.content.as_deref(), Some("answer"));
         assert_eq!(
             r.choices[0].message.reasoning_content.as_deref(),
-            wanted.then_some("public summary")
+            Some("private fixturepublic summary")
         );
         assert_eq!(
-            take(&seen).json().pointer("/reasoning/summary").is_some(),
-            wanted
+            take(&seen).json().pointer("/reasoning/summary"),
+            effort.map(|_| json!("auto")).as_ref()
         );
     }
 }
 #[tokio::test]
-async fn kiro_private_inline_segments_remain_filtered_across_frame_boundaries() {
+async fn kiro_reasoning_events_become_reasoning_content() {
     let frames = [
-        frame("assistantResponseEvent", json!({"content":"ok<thin"})),
         frame(
-            "assistantResponseEvent",
-            json!({"content":"king>private fixture</thi"}),
+            "reasoningContentEvent",
+            json!({"reasoningText":{"text":"plan"}}),
         ),
-        frame("assistantResponseEvent", json!({"content":"nking>!"})),
-        frame("reasoningContentEvent", json!({"text":"not public"})),
+        frame(
+            "reasoningContentEvent",
+            json!({"reasoningText":{"signature":"sig"}}),
+        ),
+        frame("assistantResponseEvent", json!({"content":"ok"})),
         frame("messageStopEvent", json!({})),
     ]
     .concat();
@@ -480,8 +551,11 @@ async fn kiro_private_inline_segments_remain_filtered_across_frame_boundaries() 
     else {
         panic!()
     };
-    assert_eq!(r.choices[0].message.content.as_deref(), Some("ok!"));
-    assert!(r.choices[0].message.reasoning_content.is_none());
+    assert_eq!(r.choices[0].message.content.as_deref(), Some("ok"));
+    assert_eq!(
+        r.choices[0].message.reasoning_content.as_deref(),
+        Some("plan")
+    );
     take(&seen);
 }
 #[tokio::test]
@@ -526,7 +600,7 @@ async fn cloud_code_usage_only_tail_and_safety_stop_are_not_dropped() {
     take(&seen);
 }
 #[tokio::test]
-async fn oidc_refresh_is_tied_to_the_existing_registration_and_unknown_issuers_are_rejected() {
+async fn oidc_refresh_reuses_the_existing_registration() {
     let (url, seen) = listener(vec![Reply::json(
         json!({"accessToken":"fixture-fresh","expiresIn":300}),
     )]);
@@ -544,20 +618,56 @@ async fn oidc_refresh_is_tied_to_the_existing_registration_and_unknown_issuers_a
         json!({"clientId":"fixture-client","clientSecret":"fixture-registration","refreshToken":"fixture +/refresh","grantType":"refresh_token"})
     );
     c.provider_specific_data
-        .insert("authMethod".into(), json!("unrecognized-issuer"));
-    assert!(
-        p.refresh(&c)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("original issuer")
-    );
+        .insert("authMethod".into(), json!("api_key"));
+    assert!(p.refresh(&c).await.is_err());
 }
 
 #[tokio::test]
-async fn production_native_constructors_and_quota_task_cannot_send_a_single_request() {
-    // A proxy trap would see CONNECT or ordinary HTTP if any native default
-    // attempted egress, irrespective of destination. No real tokens/hostnames.
+async fn kiro_signed_reasoning_is_replayed_and_dropped_after_a_signature_400() {
+    let signed = Reply::bytes(
+        "application/vnd.amazon.eventstream",
+        [
+            frame(
+                "reasoningContentEvent",
+                json!({"reasoningText":{"text":"plan","signature":"sig"}}),
+            ),
+            frame("assistantResponseEvent", json!({"content":"hello"})),
+            frame("messageStopEvent", json!({})),
+        ]
+        .concat(),
+    );
+    let (url, seen) = listener(vec![
+        signed,
+        Reply {
+            status: 400,
+            ..Reply::json(json!({"message":"THINKING_SIGNATURE_INVALID"}))
+        },
+        aws(),
+    ]);
+    let p = KiroProvider::fixture(client(), &url);
+    let c = conn(p.kind());
+    let mut req = prompt();
+    p.execute(&c, "claude-sonnet-5", &req).await.unwrap();
+    take(&seen);
+    req.messages
+        .push(serde_json::from_value(json!({"role":"assistant","content":"hello"})).unwrap());
+    req.messages
+        .push(serde_json::from_value(json!({"role":"user","content":"next"})).unwrap());
+    let ProviderResponse::Json(r) = p.execute(&c, "claude-sonnet-5", &req).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(r.choices[0].message.content.as_deref(), Some("hello"));
+    let replayed = take(&seen).json();
+    let arm = "/conversationState/history/1/assistantResponseMessage/reasoningContent";
+    assert_eq!(
+        replayed.pointer(&format!("{arm}/reasoningText/signature")),
+        Some(&json!("sig"))
+    );
+    assert!(take(&seen).json().pointer(arm).is_none());
+}
+
+#[tokio::test]
+async fn zero_interval_quota_guard_never_sends_a_request() {
     let trap = TcpListener::bind("127.0.0.1:0").unwrap();
     trap.set_nonblocking(true).unwrap();
     let client = reqwest::Client::builder()
@@ -566,27 +676,6 @@ async fn production_native_constructors_and_quota_task_cannot_send_a_single_requ
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    let providers: Vec<Box<dyn ProviderExecutor>> = vec![
-        Box::new(CodexProvider::new(client.clone(), None)),
-        Box::new(AntigravityProvider::new(client.clone())),
-        Box::new(KiroProvider::new(
-            client.clone(),
-            omniroute_core::config::Kiro429Policy {
-                max_attempts: 200,
-                min_delay: Duration::ZERO,
-                max_delay: Duration::ZERO,
-            },
-        )),
-    ];
-    for p in providers {
-        let c = conn(p.kind());
-        let err = p.execute(&c, "fixture", &prompt()).await.err().unwrap();
-        assert_eq!(err.client_status().as_u16(), 501);
-        assert!(!err.class().should_failover());
-        let err = p.refresh(&c).await.unwrap_err();
-        assert_eq!(err.client_status().as_u16(), 501);
-        assert!(!err.class().should_failover());
-    }
     let path =
         std::env::temp_dir().join(format!("omni-native-guard-{}.sqlite", uuid::Uuid::new_v4()));
     std::fs::File::create_new(&path).unwrap();
@@ -594,7 +683,7 @@ async fn production_native_constructors_and_quota_task_cannot_send_a_single_requ
     let guard = super::kiro::run_quota_guard(
         client,
         db,
-        Duration::from_secs(1),
+        Duration::ZERO,
         tokio_util::sync::CancellationToken::new(),
     );
     tokio::time::timeout(Duration::from_secs(1), guard)

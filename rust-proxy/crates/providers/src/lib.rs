@@ -2,9 +2,8 @@ pub mod antigravity;
 pub mod codex;
 pub mod compatible;
 pub mod kiro;
-#[cfg(test)]
 mod native;
-mod restricted;
+mod public_creds;
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -1,19 +1,98 @@
-//! HTTP Responses protocol. Refresh grants are presented once, with no scope
-//! escalation; refresh-token rotation is committed by the routing layer.
+//! ChatGPT Codex Responses transport. Refresh grants are presented once, with no
+//! scope (a scope can invalidate sibling token families); rotation is committed
+//! by the routing layer with a compare-and-set.
 use crate::native::{self, Event, SseProtocol};
+use crate::public_creds::PublicCred;
 use async_trait::async_trait;
 use omniroute_core::{error::UpstreamError, types::*};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-pub(crate) struct Transport {
+const ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
+const ISSUER: &str = "https://auth.openai.com/oauth/token";
+const DEFAULT_CLIENT_VERSION: &str = "0.159.2";
+const ORIGINATOR: &str = "codex_cli_rs";
+const EFFORTS: [&str; 8] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+pub struct CodexProvider {
     client: reqwest::Client,
-    client_version: Option<String>,
+    client_version: String,
     endpoint: String,
     issuer: String,
 }
+impl CodexProvider {
+    pub fn new(client: reqwest::Client, version: Option<String>) -> Self {
+        let client_version = version
+            .filter(|v| {
+                v.len() <= 32
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            })
+            .unwrap_or_else(|| DEFAULT_CLIENT_VERSION.to_owned());
+        Self {
+            client,
+            client_version,
+            endpoint: ENDPOINT.into(),
+            issuer: ISSUER.into(),
+        }
+    }
+    fn user_agent(&self) -> String {
+        format!(
+            "codex-cli/{} (Windows 10.0.26200; x64)",
+            self.client_version
+        )
+    }
+}
 
-fn body(model: &str, req: &ChatCompletionRequest) -> Result<Value, UpstreamError> {
+fn account_id(c: &ProviderConnection) -> Option<&str> {
+    native::property(c, "workspaceId")
+        .or_else(|| native::property(c, "accountId"))
+        .or_else(|| native::property(c, "chatgptAccountId"))
+}
+
+/// The Responses backend rejects outputs without a call and calls without an output.
+fn pair_tool_items(input: Vec<Value>) -> Vec<Value> {
+    let calls: HashSet<String> = input
+        .iter()
+        .filter(|v| v["type"] == "function_call")
+        .filter_map(|v| v["call_id"].as_str().map(str::to_owned))
+        .collect();
+    let outputs: HashSet<String> = input
+        .iter()
+        .filter(|v| v["type"] == "function_call_output")
+        .filter_map(|v| v["call_id"].as_str().map(str::to_owned))
+        .collect();
+    input
+        .into_iter()
+        .filter(|v| {
+            v["type"] != "function_call_output"
+                || v["call_id"].as_str().is_some_and(|id| calls.contains(id))
+        })
+        .flat_map(|v| {
+            let missing = (v["type"] == "function_call")
+                .then(|| v["call_id"].as_str())
+                .flatten()
+                .filter(|id| !outputs.contains(*id))
+                .map(|id| json!({"type":"function_call_output","call_id":id,"output":""}));
+            std::iter::once(v).chain(missing)
+        })
+        .collect()
+}
+
+fn split_effort(model: &str) -> (&str, Option<&str>) {
+    model
+        .rsplit_once('-')
+        .filter(|(base, suffix)| base.starts_with("gpt-") && EFFORTS.contains(suffix))
+        .map_or((model, None), |(base, suffix)| (base, Some(suffix)))
+}
+
+fn body(
+    model: &str,
+    req: &ChatCompletionRequest,
+    cache_key: Option<&str>,
+) -> Result<Value, UpstreamError> {
     let mut input = Vec::new();
     let mut instructions = Vec::new();
     for m in &req.messages {
@@ -68,27 +147,36 @@ fn body(model: &str, req: &ChatCompletionRequest) -> Result<Value, UpstreamError
     if input.is_empty() {
         return Err(native::invalid("missing input messages"));
     }
-    let mut base = model;
-    let mut effort = req.reasoning_effort.map(|v| json!(v));
-    if let Some((m, suffix)) = model.rsplit_once('-')
-        && matches!(
-            suffix,
-            "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-        )
-        && m.starts_with("gpt-")
-    {
-        base = m;
-        if effort.is_none() {
-            effort = Some(json!(suffix));
-        }
-    }
+    let input = pair_tool_items(input);
+    let (base, suffix) = split_effort(model);
+    let effort = suffix
+        .map(|s| json!(s))
+        .or_else(|| req.reasoning_effort.map(|v| json!(v)));
     let mut b = json!({"model":base,"input":input,"stream":true,"store":false,
         "instructions":if instructions.is_empty(){"You are a ChatGPT agent.".into()}else{instructions.join("\n\n")}});
     if let Some(v) = effort {
+        let summary = v != "none";
         b["reasoning"] = json!({"effort":v});
+        if summary {
+            b["reasoning"]["summary"] = json!("auto");
+        }
     }
-    if req.include_thoughts == Some(true) {
-        b["reasoning"]["summary"] = json!("auto");
+    let session = req
+        .extra
+        .get("session_id")
+        .filter(|v| !v.is_null())
+        .or_else(|| req.extra.get("conversation_id"));
+    let keys = [
+        req.extra.get("prompt_cache_key").and_then(Value::as_str),
+        session.and_then(Value::as_str),
+        cache_key,
+    ];
+    if let Some(k) = keys.into_iter().flatten().map(str::trim).find(|k| {
+        (1..=200).contains(&k.len())
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    }) {
+        b["prompt_cache_key"] = json!(k);
     }
     if let Some(tools) = &req.tools {
         b["tools"] = Value::Array(
@@ -121,11 +209,41 @@ fn body(model: &str, req: &ChatCompletionRequest) -> Result<Value, UpstreamError
 }
 #[derive(Default)]
 struct Responses {
-    public_summaries: bool,
     // Output indices include messages and other items. OpenAI chat tool indices don't.
     tools: HashMap<u64, u32>,
     any_args: HashSet<u64>,
     text_parts: HashSet<(u64, u64)>,
+    summary_at: Option<(String, u64)>,
+}
+fn failure(v: &Value) -> UpstreamError {
+    let e = v
+        .pointer("/response/error")
+        .or_else(|| v.get("error"))
+        .unwrap_or(&Value::Null);
+    let text = format!(
+        "{} {}",
+        e["code"].as_str().unwrap_or(""),
+        e["message"].as_str().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    if [
+        "usage_limit_reached",
+        "rate_limit",
+        "quota",
+        "limit reached",
+    ]
+    .iter()
+    .any(|k| text.contains(k))
+    {
+        return UpstreamError::http(429, "upstream usage limit reached");
+    }
+    if ["server_is_overloaded", "at capacity", "service_unavailable"]
+        .iter()
+        .any(|k| text.contains(k))
+    {
+        return UpstreamError::http(503, "upstream overloaded");
+    }
+    native::protocol("upstream Responses request failed")
 }
 impl Responses {
     fn item(
@@ -205,7 +323,25 @@ impl SseProtocol for Responses {
                 self.text_parts.insert((idx, part));
                 out.push(Event::Text(t.into()));
             }
-            Some("response.reasoning_summary_text.delta") if self.public_summaries => {
+            Some("response.reasoning_summary_text.delta") => {
+                if let Some(t) = v["delta"].as_str() {
+                    let at = (
+                        v["item_id"].as_str().unwrap_or("").to_owned(),
+                        v["summary_index"].as_u64().unwrap_or(0),
+                    );
+                    let next_section = self
+                        .summary_at
+                        .as_ref()
+                        .is_some_and(|(item, i)| *item == at.0 && *i != at.1);
+                    self.summary_at = Some(at);
+                    out.push(Event::Summary(if next_section {
+                        format!("\n\n{t}")
+                    } else {
+                        t.to_owned()
+                    }));
+                }
+            }
+            Some("response.reasoning_text.delta") => {
                 if let Some(t) = v["delta"].as_str() {
                     out.push(Event::Summary(t.to_owned()));
                 }
@@ -289,7 +425,7 @@ impl SseProtocol for Responses {
                 ));
             }
             Some("response.failed" | "error" | "response.cancelled") => {
-                return Err(native::protocol("upstream Responses request failed"));
+                return Err(failure(v));
             }
             Some(_) => {}
             None => return Err(native::protocol("missing Responses event type")),
@@ -298,7 +434,7 @@ impl SseProtocol for Responses {
     }
 }
 #[async_trait]
-impl ProviderExecutor for Transport {
+impl ProviderExecutor for CodexProvider {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Codex
     }
@@ -311,39 +447,40 @@ impl ProviderExecutor for Transport {
         model: &str,
         request: &ChatCompletionRequest,
     ) -> Result<ProviderResponse, UpstreamError> {
+        let account = account_id(c);
         let mut req = self
             .client
             .post(&self.endpoint)
             .bearer_auth(native::token(c, self.kind())?)
             .header("accept", "text/event-stream")
-            .json(&body(model, request)?);
-        if let Some(id) =
-            native::property(c, "accountId").or_else(|| native::property(c, "chatgptAccountId"))
-        {
-            req = req.header("chatgpt-account-id", id);
-        }
-        if let Some(v) = &self.client_version {
-            req = req.header("version", v);
+            .header("version", &self.client_version)
+            .header("openai-beta", "responses_websockets=2026-02-06")
+            .header("user-agent", self.user_agent())
+            .header("originator", ORIGINATOR)
+            .json(&body(model, request, account)?);
+        if let Some(id) = account {
+            req = req
+                .header("chatgpt-account-id", id)
+                .header("session_id", id);
         }
         let stream = native::sse(
-            native::response(req).await?,
-            Responses {
-                public_summaries: request.include_thoughts == Some(true),
-                ..Default::default()
-            },
+            native::response(req, self.kind()).await?,
+            Responses::default(),
             native::Chunks::new(request),
         )?;
         native::deliver(request, stream).await
     }
     async fn refresh(&self, c: &ProviderConnection) -> Result<RefreshedTokens, UpstreamError> {
         let token = native::refresh_token(c, self.kind())?;
-        let id = native::property(c, "clientId").ok_or_else(|| {
-            native::refresh_error("configure the client's registered Codex OAuth ID")
-        })?;
+        let default_id = PublicCred::CodexId.resolve_public_cred();
+        let id = native::property(c, "clientId").unwrap_or(&default_id);
         native::refreshed(
+            self.kind(),
             self.client
                 .post(&self.issuer)
                 .header("content-type", "application/x-www-form-urlencoded")
+                .header("user-agent", self.user_agent())
+                .header("originator", ORIGINATOR)
                 .body(native::form(&[
                     ("grant_type", "refresh_token"),
                     ("refresh_token", token),
@@ -355,12 +492,12 @@ impl ProviderExecutor for Transport {
 }
 
 #[cfg(test)]
-impl Transport {
+impl CodexProvider {
     pub(crate) fn fixture(client: reqwest::Client, url: &str) -> Self {
         native::assert_fixture_origin(url);
         Self {
             client,
-            client_version: Some("test".into()),
+            client_version: "test".into(),
             endpoint: format!("{url}/responses"),
             issuer: format!("{url}/token"),
         }
