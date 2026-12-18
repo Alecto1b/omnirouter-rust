@@ -1,0 +1,105 @@
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use crate::types::Secret;
+
+const DEFAULT_PORT: u16 = 20128;
+const DEFAULT_KIRO_429_MAX_ATTEMPTS: u32 = 200;
+const DEFAULT_QUOTA_GUARD_INTERVAL_SECS: u64 = 120;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("HOME is not set and DATA_DIR was not provided")]
+    NoDataDir,
+    #[error("failed to read {path}: {source}")]
+    EnvFile {
+        path: PathBuf,
+        source: dotenvy::Error,
+    },
+    #[error("invalid value for {key}")]
+    Invalid { key: &'static str },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Kiro429Policy {
+    pub max_attempts: u32,
+    pub min_delay: Duration,
+    pub max_delay: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub bind: SocketAddr,
+    pub data_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub storage_encryption_key: Option<Secret>,
+    pub require_api_key: bool,
+    pub kiro_429: Kiro429Policy,
+    pub codex_client_version: Option<String>,
+    pub quota_guard_interval: Duration,
+}
+
+struct Source(HashMap<String, String>);
+
+impl Source {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str).filter(|v| !v.is_empty())
+    }
+
+    fn parse<T: FromStr>(&self, key: &'static str, default: T) -> Result<T, ConfigError> {
+        self.get(key)
+            .map_or(Ok(default), |raw| raw.trim().parse().map_err(|_| ConfigError::Invalid { key }))
+    }
+}
+
+impl Config {
+    pub fn load() -> Result<Self, ConfigError> {
+        let data_dir = resolve_data_dir()?;
+        let file_vars = read_env_file(&data_dir.join(".env"))?;
+        let source = Source(file_vars.into_iter().chain(std::env::vars()).collect());
+        Self::from_source(data_dir, &source)
+    }
+
+    fn from_source(data_dir: PathBuf, source: &Source) -> Result<Self, ConfigError> {
+        let host: IpAddr = source.parse("RUST_PROXY_HOST", IpAddr::V4(Ipv4Addr::LOCALHOST))?;
+        let port: u16 = source.parse("RUST_PROXY_PORT", DEFAULT_PORT)?;
+        let db_path = source
+            .get("OMNIROUTE_DB_PATH")
+            .map_or_else(|| data_dir.join("storage.sqlite"), PathBuf::from);
+        Ok(Self {
+            bind: SocketAddr::new(host, port),
+            db_path,
+            storage_encryption_key: source.get("STORAGE_ENCRYPTION_KEY").map(Secret::new),
+            require_api_key: source.parse("REQUIRE_API_KEY", false)?,
+            kiro_429: Kiro429Policy {
+                max_attempts: source.parse("KIRO_429_MAX_ATTEMPTS", DEFAULT_KIRO_429_MAX_ATTEMPTS)?,
+                min_delay: Duration::from_millis(source.parse("KIRO_429_MIN_DELAY_MS", 0)?),
+                max_delay: Duration::from_millis(source.parse("KIRO_429_MAX_DELAY_MS", 0)?),
+            },
+            codex_client_version: source.get("CODEX_CLIENT_VERSION").map(str::to_owned),
+            quota_guard_interval: Duration::from_secs(
+                source.parse("KIRO_QUOTA_GUARD_INTERVAL_SECS", DEFAULT_QUOTA_GUARD_INTERVAL_SECS)?,
+            ),
+            data_dir,
+        })
+    }
+}
+
+fn resolve_data_dir() -> Result<PathBuf, ConfigError> {
+    std::env::var_os("DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".omniroute")))
+        .ok_or(ConfigError::NoDataDir)
+}
+
+fn read_env_file(path: &Path) -> Result<Vec<(String, String)>, ConfigError> {
+    let to_error = |source| ConfigError::EnvFile { path: path.to_owned(), source };
+    match dotenvy::from_path_iter(path) {
+        Ok(iter) => iter.collect::<Result<_, _>>().map_err(to_error),
+        Err(err) if err.not_found() => Ok(Vec::new()),
+        Err(err) => Err(to_error(err)),
+    }
+}
