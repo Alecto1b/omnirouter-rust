@@ -4,6 +4,8 @@ pub mod chat;
 pub mod error;
 mod health;
 mod management;
+mod model_lock;
+mod selection;
 
 use axum::{
     Router,

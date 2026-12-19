@@ -27,6 +27,7 @@ pub struct RouteAccount {
     pub oauth: bool,
     pub exclusions: Vec<String>,
     pub ready: bool,
+    pub quota_until: Option<DateTime<Utc>>,
 }
 fn string_list(raw: Option<String>, table: &'static str) -> Result<Vec<String>, DbError> {
     match raw.as_deref() {
@@ -112,13 +113,26 @@ impl Db {
     /// Public settings only. Never select an entire settings namespace: it can contain secrets.
     pub async fn catalog_settings(&self) -> Result<BTreeMap<String, Value>, DbError> {
         self.read(|c|{
-            let mut s=c.prepare_cached("SELECT key,value FROM key_value WHERE namespace='settings' AND key IN ('blockedProviders','hidePaidModels','modelVisibilityAllowlist','modelVisibilityDenylist','modelsCatalogPrefixMode','fallbackStrategy','providerStrategies')")?;
+            let mut s=c.prepare_cached("SELECT key,value FROM key_value WHERE namespace='settings' AND key IN (
+                'blockedProviders','hidePaidModels','modelVisibilityAllowlist','modelVisibilityDenylist',
+                'modelsCatalogPrefixMode','fallbackStrategy','providerStrategies','stickyRoundRobinLimit',
+                'sessionAffinityTtlMs','codexSessionAffinityTtlMs','resilienceSettings','modelLockout')")?;
             let mut out=BTreeMap::new();let mut rows=s.query([])?;
             while let Some(r)=rows.next()?{let v:String=r.get(1)?;out.insert(r.get(0)?,serde_json::from_str(&v).map_err(|_|invalid("settings","invalid catalog setting"))?);}Ok(out)
         }).await
     }
-    pub async fn route_accounts(&self) -> Result<Vec<RouteAccount>, DbError> {
-        self.read(|c|{
+    pub async fn route_accounts(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Vec<RouteAccount>, DbError> {
+        let path = |kind| {
+            requested
+                .and_then(|s| QuotaScope::for_model(kind, s))
+                .map(QuotaScope::path)
+        };
+        let codex = path(ProviderKind::Codex);
+        let agy = path(ProviderKind::Antigravity);
+        self.read(move |c|{
             let mut q=c.prepare_cached("SELECT p.id,p.provider,n.prefix,n.type,COALESCE(p.priority,0),
                 COALESCE(json_extract(p.provider_specific_data,'$.excludedModels'),json_extract(p.provider_specific_data,'$.excluded_models')),
                 (p.rate_limited_until IS NULL OR COALESCE(julianday(p.rate_limited_until)<=julianday('now'),0))
@@ -129,16 +143,20 @@ impl Db {
                 AND NOT EXISTS(SELECT 1 FROM api_keys k, json_each(k.allowed_connections) lease WHERE k.is_active=1 AND k.revoked_at IS NULL AND lease.value=p.id AND EXISTS(SELECT 1 FROM json_each(k.scopes) WHERE value='lease:exclusive'))
                 AND NOT EXISTS(SELECT 1 FROM quota_pool_connections WHERE connection_id=p.id)
                 AND NOT EXISTS(SELECT 1 FROM provider_quota_state WHERE connection_id=p.id AND token_limit>0),
-                COALESCE(p.auth_type='oauth',0)
+                COALESCE(p.auth_type='oauth',0),
+                CAST(CASE p.provider
+                    WHEN 'codex' THEN json_extract(p.provider_specific_data,?1)
+                    WHEN 'antigravity' THEN json_extract(p.provider_specific_data,?2)
+                END AS TEXT)
                 FROM provider_connections p LEFT JOIN provider_nodes n ON n.id=p.provider WHERE p.is_active=1 AND
                 (p.provider<>'groq' OR (p.auth_type='apikey' AND p.api_key IS NOT NULL AND length(p.api_key)>0)) ORDER BY p.priority,p.updated_at DESC,p.id")?;
-            let mut rows=q.query([])?;let mut out=Vec::new();
+            let mut rows=q.query(params![codex,agy])?;let mut out=Vec::new();
             while let Some(r)=rows.next()?{
                 let provider:String=r.get(1)?;let parent:Option<String>=r.get(3)?;let kind=provider.parse().ok().or_else(||parent.as_deref().and_then(|x|x.parse().ok()));
                 let raw:Option<String>=r.get(5)?;
                 let exclusions=match raw.as_deref(){None=>vec![],Some(s) if s.starts_with('[')=>string_list(raw,"provider_connections")?,
                     Some(s)=>s.split(',').map(|x|x.trim().to_owned()).filter(|x|!x.is_empty()).collect()};
-                out.push(RouteAccount{id:r.get(0)?,provider,prefix:r.get(2)?,kind,priority:r.get(4)?,exclusions,ready:r.get(6)?,oauth:r.get(7)?});
+                out.push(RouteAccount{id:r.get(0)?,provider,prefix:r.get(2)?,kind,priority:r.get(4)?,exclusions,ready:r.get(6)?,oauth:r.get(7)?, quota_until: quota_scope::parse_until(r.get(8)?)});
             }Ok(out)
         }).await
     }

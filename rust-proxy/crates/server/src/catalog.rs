@@ -27,7 +27,9 @@ pub(crate) struct Entry {
     pub raw: String,
     pub owner: String,
     pub connection_ids: Vec<(String, i64)>,
-    pub fill_first: bool,
+    pub policy: crate::selection::RoutingPolicy,
+    pub quota_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub cooldown: crate::model_lock::Cooldown,
     pub kind: Option<ProviderKind>,
     pub metadata: Value,
 }
@@ -82,7 +84,7 @@ pub(crate) async fn entries(
         .get("hidePaidModels")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let accounts = db.route_accounts().await?;
+    let accounts = db.route_accounts(requested).await?;
     let mut sources: Vec<SourceModel> = NATIVE
         .iter()
         .flat_map(|(provider, items)| {
@@ -217,16 +219,14 @@ pub(crate) async fn entries(
         if key.is_some_and(|k| !matches_key(k, &id, &canonical, raw)) {
             continue;
         }
-        let fill_first = settings
-            .get("providerStrategies")
-            .and_then(|strategies| strategies.get(&provider))
-            .and_then(|strategy| strategy.get("fallbackStrategy"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| settings.get("fallbackStrategy").and_then(Value::as_str))
-            .is_none_or(|s| s.is_empty() || s == "fill-first");
+        let policy = if requested.is_some() {
+            crate::selection::RoutingPolicy::from_settings(&settings, &provider)
+        } else {
+            Default::default()
+        };
         let oauth_pool = group.iter().all(|a| a.oauth);
         let previous = result.get(&id);
+        let mut quota_until = previous.and_then(|e| e.quota_until);
         let usable: Vec<_> = group
             .iter()
             .filter(|a| {
@@ -241,13 +241,17 @@ pub(crate) async fn entries(
                         .get(&(provider.clone(), a.id.clone()))
                         .is_none_or(|set| set.contains(raw))
             })
-            .map(|a| {
+            .filter_map(|a| {
+                if let Some(until) = a.quota_until {
+                    quota_until = Some(quota_until.map_or(until, |prev| prev.min(until)));
+                    return None;
+                }
                 let priority = if oauth_pool && a.priority == 0 {
                     999
                 } else {
                     a.priority
                 };
-                (a.id.clone(), priority)
+                Some((a.id.clone(), priority))
             })
             .collect();
         if requested.is_none() && (configured || custom || scope.is_some()) && usable.is_empty() {
@@ -267,7 +271,9 @@ pub(crate) async fn entries(
                 owner: public_owner.into(),
                 kind: first.kind,
                 connection_ids: usable,
-                fill_first,
+                policy,
+                quota_until,
+                cooldown: crate::model_lock::Cooldown::read(&settings, oauth_pool),
                 metadata: meta,
             },
         );

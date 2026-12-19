@@ -159,20 +159,141 @@ async fn rate_limit_keeps_scope_and_only_uses_an_explicit_independent_fallback()
         assert_eq!(s.as_u16(), code, "restart lost cooldown");
         assert_eq!(main.calls.lock().unwrap().len(), 1);
         // Expire the clock synthetically for an independent second scenario, never contact a service.
-        f.sql("DELETE FROM key_value WHERE namespace='rustProviderCooldown';UPDATE provider_connections SET rate_limited_until=NULL;
+        f.sql("DELETE FROM key_value WHERE namespace='rustProviderCooldown';UPDATE provider_connections SET rate_limited_until=NULL,provider_specific_data='{}';
             INSERT INTO domain_fallback_chains(model,chain) VALUES('cx/safe-synced','[{\"provider\":\"codex\"},{\"provider\":\"kiro\",\"enabled\":true,\"priority\":1}]')");
         let app = router(state);
         let (s, v) = call_json(&app, path, "POST", token, body("cx/safe-synced")).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(alternate.calls.lock().unwrap().len(), 1);
         assert_eq!(main.calls.lock().unwrap().len(), 2);
-        f.sql("DELETE FROM key_value WHERE namespace='rustProviderCooldown';UPDATE provider_connections SET rate_limited_until=NULL;
+        f.sql("DELETE FROM key_value WHERE namespace='rustProviderCooldown';UPDATE provider_connections SET rate_limited_until=NULL,provider_specific_data='{}';
             UPDATE api_keys SET allowed_connections='[\"cx-1\"]' WHERE id='any'");
         let (s, _) = call_json(&app, path, "POST", token, body("cx/safe-synced")).await;
         assert_eq!(s.as_u16(), code);
         assert_eq!(alternate.calls.lock().unwrap().len(), 1);
     }
 }
+#[tokio::test]
+async fn codex_429_blocks_only_its_quota_scope_across_restarts() {
+    let f = Fixture::node(false);
+    f.sql(r#"UPDATE key_value SET value='["safe-synced","other","codex-spark","bengalfox"]' WHERE key='codex:cx-1';
+             UPDATE provider_connections SET provider_specific_data='{"untouched":1}' WHERE id='cx-1';"#);
+    let limited = Behavior::new(ProviderKind::Codex, Some(429));
+    let app = router(f.state(vec![limited]));
+    let path = "/v1/chat/completions";
+    let call = |app, model: &'static str| {
+        call_json(app, path, "POST", "fixture-local-caller", body(model))
+    };
+    assert_eq!(
+        call(&app, "cx/safe-synced").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let healthy = Behavior::new(ProviderKind::Codex, None);
+    let restart = router(f.state(vec![healthy.clone()]));
+    assert_eq!(
+        call(&restart, "cx/other").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    for model in ["cx/codex-spark", "cx/bengalfox"] {
+        assert_eq!(call(&restart, model).await.0, StatusCode::OK);
+    }
+    assert_eq!(healthy.calls.lock().unwrap().len(), 2);
+    let db = rusqlite::Connection::open(&f.path).unwrap();
+    assert!(db.query_row("SELECT rate_limited_until IS NULL
+        AND json_extract(provider_specific_data,'$.untouched')=1
+        AND json_extract(provider_specific_data,'$.codexScopeRateLimitSource.codex')='fallback'
+        AND julianday(json_extract(provider_specific_data,'$.codexScopeRateLimitedUntil.codex'))>julianday('now')
+        FROM provider_connections WHERE id='cx-1'",[],|r|r.get::<_,bool>(0)).unwrap());
+    f.sql(r#"UPDATE provider_connections SET provider_specific_data='{"codexScopeRateLimitedUntil":{"codex":"2000-01-01T00:00:00Z","spark":"2999-01-01T00:00:00Z"},"codexScopeRateLimitSource":{"spark":"quota_reset"}}' WHERE id='cx-1'"#);
+    assert_eq!(
+        call(&restart, "cx/codex-spark").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(call(&restart, "cx/other").await.0, StatusCode::OK);
+}
+
+struct CloudLimit {
+    quota: bool,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl ProviderExecutor for CloudLimit {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Antigravity
+    }
+    fn models(&self) -> Vec<ModelInfo> {
+        vec![]
+    }
+    async fn execute(
+        &self,
+        _: &ProviderConnection,
+        model: &str,
+        _: &ChatCompletionRequest,
+    ) -> Result<ProviderResponse, UpstreamError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let mut error = UpstreamError::http(429, "fixture");
+            if let UpstreamError::Http {
+                class, retry_after, ..
+            } = &mut error
+            {
+                *retry_after = Some(Duration::from_secs(120));
+                if self.quota {
+                    *class = omniroute_core::error::UpstreamClass::Quota;
+                }
+            }
+            return Err(error);
+        }
+        Ok(ProviderResponse::Json(serde_json::from_value(json!({"id":"test","object":"chat.completion","created":1,"model":model,"choices":[]})).unwrap()))
+    }
+    async fn refresh(&self, _: &ProviderConnection) -> Result<RefreshedTokens, UpstreamError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn cloud_code_throttles_a_model_and_persists_only_exhausted_families() {
+    let path = "/v1/chat/completions";
+    for quota in [false, true] {
+        let call = |app, model: &'static str| {
+            call_json(app, path, "POST", "fixture-local-caller", body(model))
+        };
+        let f = Fixture::node(false);
+        f.sql(r#"INSERT INTO provider_connections(id,provider,auth_type,priority,updated_at,created_at)
+            VALUES('cloud','antigravity','oauth',1,'2031','2030');
+            INSERT INTO key_value VALUES('customModels','antigravity','[{"id":"gemini-one"},{"id":"gemini-two"},{"id":"claude-other"}]')"#);
+        let exec = Arc::new(CloudLimit {
+            quota,
+            calls: AtomicUsize::new(0),
+        });
+        let app = router(f.state(vec![exec.clone()]));
+        for _ in 0..2 {
+            assert_eq!(
+                call(&app, "antigravity/gemini-one").await.0,
+                StatusCode::TOO_MANY_REQUESTS
+            );
+        }
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            call(&app, "antigravity/claude-other").await.0,
+            StatusCode::OK
+        );
+        let sibling = if quota {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(call(&app, "antigravity/gemini-two").await.0, sibling);
+        let restarted = router(f.state(vec![exec.clone()]));
+        assert_eq!(call(&restarted, "antigravity/gemini-one").await.0, sibling);
+        f.sql("UPDATE provider_connections SET provider_specific_data='{}' WHERE id='cloud'");
+        assert_eq!(
+            call(&restarted, "antigravity/gemini-one").await.0,
+            StatusCode::OK
+        );
+    }
+}
+
 struct FirstAccountLimited(Mutex<Vec<String>>);
 #[async_trait]
 impl ProviderExecutor for FirstAccountLimited {
@@ -233,6 +354,142 @@ async fn fill_first_preserves_account_order_and_rechecks_eligibility() {
     }
     f.sql(r#"UPDATE key_value SET value='["other"]' WHERE key='codex:cx-2'"#);
     assert_eq!(call().await.0, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+fn paired_accounts() -> Fixture {
+    let f = Fixture::node(false);
+    f.sql(r#"UPDATE provider_connections SET priority=1 WHERE id='cx-1';
+             INSERT INTO provider_connections(id,provider,auth_type,access_token,priority,updated_at,created_at)
+             VALUES('cx-2','codex','oauth','synthetic',2,'2031','2030');
+             INSERT INTO key_value VALUES('syncedAvailableModels','codex:cx-2','["safe-synced"]');"#);
+    f
+}
+
+async fn session_request(app: &Router, session: &str) {
+    let mut input = body("cx/safe-synced");
+    input["metadata"] = json!({"session_id":"lower-priority"});
+    let mut req = request(
+        "POST",
+        "/v1/chat/completions",
+        input,
+        "fixture-local-caller",
+    );
+    req.headers_mut()
+        .insert("x-session-id", session.parse().unwrap());
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn affinity_is_persistent_scoped_and_rechecks_eligibility() {
+    let f = paired_accounts();
+    f.sql("INSERT INTO key_value VALUES ('settings','codexSessionAffinityTtlMs','60000')");
+    let exec = Behavior::new(ProviderKind::Codex, None);
+    let app = router(f.state(vec![exec.clone()]));
+    session_request(&app, "first").await;
+    session_request(&app, "second").await;
+    let restarted = router(f.state(vec![exec.clone()]));
+    session_request(&restarted, "second").await;
+    assert_eq!(*exec.calls.lock().unwrap(), ["cx-1", "cx-2", "cx-2"]);
+    let db = rusqlite::Connection::open(&f.path).unwrap();
+    let key = format!(
+        "codex:{}",
+        hex::encode(Sha256::digest("codex:header:second"))
+    );
+    let pinned = || {
+        db.query_row(
+        "SELECT json_extract(value,'$.connectionId') FROM key_value WHERE namespace='session_account_affinity' AND key=?1",
+        [&key], |r| r.get::<_,String>(0)
+    ).unwrap()
+    };
+    assert_eq!(pinned(), "cx-2");
+    f.sql(r#"UPDATE api_keys SET allowed_connections='["cx-1"]' WHERE id='any'"#);
+    session_request(&restarted, "second").await;
+    assert_eq!(pinned(), "cx-1");
+    f.sql(r#"UPDATE api_keys SET allowed_connections='[]' WHERE id='any';
+             UPDATE key_value SET value=json_set(value,'$.expiresAt','2000-01-01T00:00:00.000Z') WHERE namespace='session_account_affinity';
+             UPDATE provider_connections SET last_used_at=NULL WHERE id='cx-2'"#);
+    session_request(&restarted, "second").await;
+    assert_eq!(pinned(), "cx-2");
+    f.sql("INSERT INTO key_value VALUES ('settings','sessionAffinityTtlMs','0')");
+    session_request(&restarted, "second").await;
+    assert_eq!(exec.calls.lock().unwrap().last().unwrap(), "cx-1");
+}
+
+#[tokio::test]
+async fn parallel_turns_share_one_affinity_and_failover_moves_it() {
+    let f = paired_accounts();
+    f.sql("INSERT INTO key_value VALUES ('settings','sessionAffinityTtlMs','60000')");
+    let exec = Behavior::new(ProviderKind::Codex, None);
+    let app = router(f.state(vec![exec.clone()]));
+    futures_util::future::join_all((0..8).map(|_| session_request(&app, "same"))).await;
+    assert_eq!(*exec.calls.lock().unwrap(), ["cx-1"; 8]);
+    let count = || {
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .query_row(
+                "SELECT consecutive_use_count FROM provider_connections WHERE id='cx-1'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(count(), 8);
+    let limited = Arc::new(FirstAccountLimited(Mutex::new(vec![])));
+    let failover = router(f.state(vec![limited.clone()]));
+    session_request(&failover, "same").await;
+    assert_eq!(*limited.0.lock().unwrap(), ["cx-1", "cx-2"]);
+    f.sql("UPDATE provider_connections SET rate_limited_until=NULL, provider_specific_data='{}'");
+    session_request(&app, "same").await;
+    assert_eq!(exec.calls.lock().unwrap().last().unwrap(), "cx-2");
+}
+
+#[tokio::test]
+async fn strict_random_cycles_the_pool_and_p2c_avoids_recent_errors() {
+    let f = paired_accounts();
+    f.sql(r#"INSERT INTO key_value VALUES ('settings','fallbackStrategy','"strict-random"')"#);
+    let exec = Behavior::new(ProviderKind::Codex, None);
+    let app = router(f.state(vec![exec.clone()]));
+    for _ in 0..6 {
+        session_request(&app, "ignored").await;
+    }
+    assert!(exec.calls.lock().unwrap().windows(2).all(|w| w[0] != w[1]));
+    f.sql(
+        r#"UPDATE key_value SET value='"p2c"' WHERE key='fallbackStrategy';
+        UPDATE provider_connections SET error_code='429' WHERE id='cx-1'"#,
+    );
+    session_request(&app, "ignored").await;
+    assert_eq!(exec.calls.lock().unwrap().last().unwrap(), "cx-2");
+    f.sql("UPDATE provider_connections SET error_code=NULL WHERE id='cx-1'");
+    session_request(&app, "ignored").await;
+    assert_eq!(exec.calls.lock().unwrap().last().unwrap(), "cx-1");
+}
+
+#[tokio::test]
+async fn round_robin_and_least_used_follow_persisted_recency_and_backoff() {
+    let f = paired_accounts();
+    f.sql(
+        r#"INSERT INTO key_value VALUES ('settings','fallbackStrategy','"round-robin"'),
+        ('settings','providerStrategies','{"codex":{"stickyRoundRobinLimit":2}}');"#,
+    );
+    let exec = Behavior::new(ProviderKind::Codex, None);
+    let app = router(f.state(vec![exec.clone()]));
+    for _ in 0..4 {
+        session_request(&app, "ignored").await;
+    }
+    assert_eq!(
+        *exec.calls.lock().unwrap(),
+        ["cx-1", "cx-1", "cx-2", "cx-2"]
+    );
+    f.sql(
+        r#"UPDATE key_value SET value='"least-used"' WHERE key='fallbackStrategy';
+        UPDATE provider_connections SET backoff_level=1,last_used_at=NULL WHERE id='cx-1'"#,
+    );
+    session_request(&app, "ignored").await;
+    assert_eq!(exec.calls.lock().unwrap().last().unwrap(), "cx-2");
+    f.sql("UPDATE provider_connections SET backoff_level=0");
+    session_request(&app, "ignored").await;
+    assert_eq!(exec.calls.lock().unwrap().last().unwrap(), "cx-1");
 }
 
 #[tokio::test]

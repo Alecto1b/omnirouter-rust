@@ -1,4 +1,4 @@
-//! Read the existing OmniRoute store without creating, migrating, or deleting rows.
+//! Use the existing OmniRoute database without creating or migrating its schema.
 //! A key's identity is not an authorization grant: endpoint, model, budget,
 //! schedule, IP and other request policies are checked separately by the caller.
 
@@ -6,7 +6,11 @@ mod accounts;
 mod crypto;
 mod fallback;
 mod policy;
+mod quota_scope;
+mod selection;
 pub use policy::{KeyPolicy, RouteAccount, safe_model};
+pub use quota_scope::QuotaScope;
+pub use selection::Selection;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

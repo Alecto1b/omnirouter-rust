@@ -80,10 +80,29 @@ pub(crate) async fn rejected(
 ) -> (UpstreamError, String) {
     let mut err = http_error(&r);
     let body = bounded_text(r, 8 * 1024).await;
-    if let UpstreamError::Http { retry_after, .. } = &mut err
-        && retry_after.is_none()
+    if let UpstreamError::Http {
+        status,
+        class,
+        retry_after,
+        ..
+    } = &mut err
     {
-        *retry_after = body_retry_after(&body);
+        if retry_after.is_none() {
+            *retry_after = body_retry_after(&body);
+        }
+        if provider == ProviderKind::Antigravity
+            && *status == 429
+            && super::antigravity::exhausted(&body)
+        {
+            *class = UpstreamClass::Quota;
+        }
+        if provider == ProviderKind::Codex
+            && matches!(*status, 429 | 502 | 503)
+            && let Ok(data) = serde_json::from_str::<Value>(&body)
+        {
+            let error = data.get("error").unwrap_or(&data);
+            codex_error_detail(error, *status, class, retry_after);
+        }
     }
     tracing::warn!(
         provider = provider.as_str(),
@@ -92,6 +111,31 @@ pub(crate) async fn rejected(
         "upstream rejected request"
     );
     (err, body)
+}
+
+pub(crate) fn codex_error_detail(
+    error: &Value,
+    status: u16,
+    class: &mut UpstreamClass,
+    retry_after: &mut Option<Duration>,
+) {
+    if matches!(status, 502 | 503) && error["code"] == "server_is_overloaded" {
+        *class = UpstreamClass::ModelCapacity;
+    }
+    if status != 429 || retry_after.is_some() {
+        return;
+    }
+    let now = Utc::now().timestamp();
+    *retry_after = error["resets_at"]
+        .as_i64()
+        .filter(|t| *t > now)
+        .map(|t| Duration::from_secs((t - now) as u64))
+        .or_else(|| {
+            error["resets_in_seconds"]
+                .as_u64()
+                .filter(|t| *t > 0)
+                .map(Duration::from_secs)
+        });
 }
 async fn bounded_text(mut r: reqwest::Response, limit: usize) -> String {
     let mut bytes = Vec::new();

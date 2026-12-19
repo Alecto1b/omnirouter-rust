@@ -7,6 +7,7 @@ pub enum UpstreamClass {
     Auth,
     Quota,
     RateLimited,
+    ModelCapacity,
     Retryable,
     Fatal,
 }

@@ -1,13 +1,14 @@
 use super::*;
-use crate::{auth, catalog};
-use omniroute_core::error::UpstreamError;
-use omniroute_core::types::{ProviderConnection, ProviderExecutor, ProviderKind};
-use omniroute_storage::KeyPolicy;
-use std::collections::HashMap;
-use std::sync::{
-    Arc, Mutex, Weak,
-    atomic::{AtomicU64, Ordering},
+use crate::{
+    auth, catalog,
+    model_lock::{Cooldown, ModelLocks, until},
+    selection::{Decks, RoutingPolicy, Strategy, shuffle},
 };
+use omniroute_core::error::{UpstreamClass, UpstreamError};
+use omniroute_core::types::{ProviderConnection, ProviderExecutor, ProviderKind};
+use omniroute_storage::{KeyPolicy, QuotaScope, Selection};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -17,7 +18,8 @@ const AUTH_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub(crate) struct Dispatch {
     refresh: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
-    rotation: AtomicU64,
+    decks: Decks,
+    model_locks: ModelLocks,
 }
 impl Dispatch {
     fn refresh_lock(&self, id: &str) -> Result<Arc<AsyncMutex<()>>, AppError> {
@@ -36,6 +38,8 @@ struct Route {
     kind: ProviderKind,
     upstream_model: String,
     connection_ids: Vec<String>,
+    policy: RoutingPolicy,
+    cooldown: Cooldown,
 }
 
 async fn resolve(
@@ -88,7 +92,19 @@ async fn resolve(
     if e.owner != kind.as_str() {
         return Err(AppError::NotReady);
     }
-    if let Some((status, until)) = runtime.app.db.provider_cooldown(kind).await? {
+    let mut ids = e.connection_ids;
+    let locked = runtime
+        .dispatch
+        .model_locks
+        .filter(kind, &e.raw, &mut ids)?;
+    let scoped = e
+        .quota_until
+        .filter(|_| ids.is_empty())
+        .map(|until| (429, until))
+        .into_iter()
+        .chain(locked)
+        .min_by_key(|(_, t)| *t);
+    if let Some((status, until)) = runtime.app.db.provider_cooldown(kind).await?.or(scoped) {
         return Err(UpstreamError::Http {
             status,
             class: omniroute_core::error::UpstreamClass::from_status(status),
@@ -97,38 +113,67 @@ async fn resolve(
         }
         .into());
     }
-    let mut ids = e.connection_ids;
-    ids.sort_by_key(|(_, p)| *p);
-    let best = ids.first().ok_or(AppError::NoAvailableAccount(kind))?.1;
-    if !e.fill_first {
-        let group = ids.iter().take_while(|(_, p)| *p == best).count();
-        let offset = (runtime.dispatch.rotation.fetch_add(1, Ordering::Relaxed) as usize) % group;
-        ids[..group].rotate_left(offset);
+    ids.sort_by_key(|(_, p)| {
+        if matches!(e.policy.strategy, Strategy::CostOptimized) && *p == 0 {
+            999
+        } else {
+            *p
+        }
+    });
+    if ids.is_empty() {
+        return Err(AppError::NoAvailableAccount(kind));
+    }
+    if e.policy.ttl_ms <= 0 && matches!(e.policy.strategy, Strategy::Random) {
+        shuffle(&mut ids);
     }
     Ok(Route {
         kind,
         upstream_model: e.raw,
         connection_ids: ids.into_iter().map(|(id, _)| id).collect(),
+        policy: e.policy,
+        cooldown: e.cooldown,
     })
-}
-
-fn until(after: Duration) -> chrono::DateTime<chrono::Utc> {
-    let now = chrono::Utc::now();
-    chrono::TimeDelta::from_std(after)
-        .ok()
-        .and_then(|d| now.checked_add_signed(d))
-        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
 }
 
 enum Next {
     Done,
     /// Try another account; optionally park this one for a while.
     Failover(Option<(Duration, &'static str)>),
+    Model(u16, Option<Duration>),
+    Scope(QuotaScope, Duration),
 }
-fn classify(result: &Result<ProviderResponse, AppError>) -> Next {
+fn classify(route: &Route, result: &Result<ProviderResponse, AppError>) -> Next {
     let Err(AppError::Upstream(e)) = result else {
         return Next::Done;
     };
+    if let UpstreamError::Http {
+        status,
+        class,
+        retry_after,
+        ..
+    } = e
+    {
+        match (route.kind, *status, *class) {
+            (ProviderKind::Codex, 429, _)
+            | (ProviderKind::Antigravity, 429, UpstreamClass::Quota) => {
+                let fallback = if route.kind == ProviderKind::Codex {
+                    route.cooldown.base
+                } else {
+                    Duration::from_secs(86400)
+                };
+                let delay = retry_after.filter(|d| !d.is_zero()).unwrap_or(fallback);
+                return match QuotaScope::for_model(route.kind, &route.upstream_model) {
+                    Some(scope) => Next::Scope(scope, delay),
+                    None => Next::Model(*status, Some(delay)),
+                };
+            }
+            (ProviderKind::Antigravity, 402 | 403 | 404 | 429 | 501..=599, _)
+            | (ProviderKind::Codex, 502 | 503, UpstreamClass::ModelCapacity) => {
+                return Next::Model(*status, *retry_after);
+            }
+            _ => {}
+        }
+    }
     match e {
         UpstreamError::Http {
             status: 402,
@@ -171,13 +216,43 @@ async fn across_accounts(
     uri: &Uri,
     key: Option<&KeyPolicy>,
     request: &ChatCompletionRequest,
-    route: Route,
+    mut route: Route,
 ) -> Result<ProviderResponse, AppError> {
     let mut last = Err(AppError::NoAvailableAccount(route.kind));
     let mut all_limited = true;
     let mut cooldown = None;
-    for id in &route.connection_ids {
-        let Some(connection) = runtime.app.db.connection(route.kind, id).await? else {
+    let selection = route
+        .policy
+        .selection(route.kind.as_str(), headers, request);
+    let mut remaining = std::mem::take(&mut route.connection_ids);
+    let mut fallback = false;
+    while !remaining.is_empty() {
+        let index = if let Some(policy) = &selection {
+            if matches!(policy, Selection::PowerOfTwo) && remaining.len() > 2 {
+                shuffle(&mut remaining);
+            }
+            let Some(selected) = runtime
+                .app
+                .db
+                .select_account(route.kind, &remaining, policy, fallback)
+                .await?
+            else {
+                break;
+            };
+            remaining
+                .iter()
+                .position(|id| *id == selected)
+                .ok_or(AppError::NotReady)?
+        } else if matches!(route.policy.strategy, Strategy::StrictRandom) {
+            runtime.dispatch.decks.next(route.kind, &remaining)?
+        } else {
+            0
+        };
+        let id = remaining.remove(index);
+        let Some(connection) = runtime.app.db.connection(route.kind, &id).await? else {
+            if let Some(Selection::Affinity { key, .. }) = &selection {
+                runtime.app.db.evict_affinity(key, &id).await?;
+            }
             continue;
         };
         let grant = Grant {
@@ -199,20 +274,43 @@ async fn across_accounts(
         if let Err(AppError::Upstream(e)) = &result {
             tracing::warn!(provider = route.kind.as_str(), status = e.client_status().as_u16(), class = ?e.class(), elapsed_ms = started.elapsed().as_millis(), "upstream attempt failed");
         }
-        let Next::Failover(park) = classify(&result) else {
+        let next = classify(&route, &result);
+        if matches!(next, Next::Done) {
             return result;
-        };
-        all_limited &= is_limit(&result);
-        if let Some((after, reason)) = park {
-            let after = after.max(Duration::from_secs(1));
-            runtime
-                .app
-                .db
-                .mark_rate_limited(id, until(after), reason)
-                .await?;
-            if is_limit(&result) {
-                cooldown = Some((id.clone(), after));
+        }
+        fallback = true;
+        if let Some(Selection::Affinity { key, .. }) = &selection {
+            runtime.app.db.evict_affinity(key, &id).await?;
+        }
+        all_limited &= is_limit(&result) && matches!(next, Next::Failover(_));
+        match next {
+            Next::Scope(scope, delay) => {
+                runtime
+                    .app
+                    .db
+                    .mark_scope_limited(&id, scope, until(delay))
+                    .await?
             }
+            Next::Model(status, delay) => runtime.dispatch.model_locks.record(
+                route.kind,
+                &id,
+                &route.upstream_model,
+                status,
+                delay,
+                route.cooldown,
+            )?,
+            Next::Failover(Some((after, reason))) => {
+                let after = after.max(Duration::from_secs(1));
+                runtime
+                    .app
+                    .db
+                    .mark_rate_limited(&id, until(after), reason)
+                    .await?;
+                if is_limit(&result) {
+                    cooldown = Some((id.clone(), after));
+                }
+            }
+            _ => {}
         }
         last = result;
     }

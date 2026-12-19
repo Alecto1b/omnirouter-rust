@@ -141,14 +141,14 @@ def prepare(backup, directory, key):
     return path
 
 
-def request(key, path, payload=None, cancel=False):
+def request(key, path, payload=None, cancel=False, headers=None):
     conn = http.client.HTTPConnection(HOST, PORT, timeout=15)
     start = time.perf_counter()
     def elapsed():
         return 1000 * (time.perf_counter() - start)
     try:
         conn.request("POST" if payload else "GET", path, json.dumps(payload) if payload else None,
-                     {"Content-Type": "application/json", "x-api-key": key})
+                     {**(headers or {}), "Content-Type": "application/json", "x-api-key": key})
         reply = conn.getresponse()
         first = elapsed()
         if reply.status != 200:
@@ -283,7 +283,62 @@ def usage_count(db):
         connection.close()
 
 
-def main(backup):
+def affinity_cases():
+    first = payload("initial")
+    for fields in [
+        {"x-codex-session-id": "a", "x-session-id": "b"},
+        {"x-session-id": "b", "x-omniroute-session": "c"},
+        {"x-omniroute-session": "c"},
+        {"x-codex-session-id": "a"},
+    ]:
+        yield first | {"session_id": "d"}, fields
+    for fields in [
+        {"metadata": {"session_id": "d"}, "conversation_id": "e"},
+        {"conversation_id": "e", "session_id": "d"},
+        {"metadata": {"sessionId": "d"}},
+        {"session_id": "d", "prompt_cache_key": "cache"},
+        {"prompt_cache_key": "cache"},
+        {"session_id": " test with spaces "},
+        {"session_id": "x" * 4097},
+    ]:
+        yield first | fields, {}
+    yield first, {}
+    yield first | {"messages": [{"role": "system", "content": "system"}] + first["messages"] +
+                                [{"role": "assistant", "content": "OK"}, {"role": "user", "content": "next"}]}, {}
+    yield payload([{"type": "text", "text": "multi"}, {"type": "text", "text": "part"}]), {}
+    yield payload("multi\npart"), {}
+    yield payload("a" * 4095 + "\U0001f680"), {}
+    yield payload(""), {"session-id": "external"}
+
+
+def compare_affinity(key, path):
+    db = sqlite3.connect(path)
+    try:
+        with db:
+            db.execute("DELETE FROM key_value WHERE namespace='session_account_affinity'")
+            db.execute("INSERT OR REPLACE INTO key_value VALUES('settings','sessionAffinityTtlMs','60000')")
+            db.execute("UPDATE provider_connections SET priority=1 WHERE id='fixture-codex'")
+            db.execute("""INSERT INTO provider_connections
+                (id,provider,auth_type,priority,access_token,provider_specific_data,created_at,updated_at)
+                VALUES('fixture-peer','codex','oauth',2,'fixture','{}',datetime('now'),datetime('now'))""")
+        cases = []
+        for body, headers in affinity_cases():
+            result = request(key, "/v1/chat/completions", body, headers=headers)
+            assert result.get("choices"), len(cases)
+            selected = db.execute("""SELECT CASE connection_id WHEN 'fixture-codex' THEN 1
+                WHEN 'fixture-peer' THEN 2 END FROM usage_history WHERE api_key_id='fixture'
+                ORDER BY rowid DESC LIMIT 1""").fetchone()[0]
+            cases.append(dict(body=body, headers=headers, selected=selected))
+        pins = db.execute("SELECT key FROM key_value WHERE namespace='session_account_affinity' ORDER BY key")
+        digest = hashlib.sha256("\n".join(row[0] for row in pins).encode()).hexdigest()
+    finally:
+        db.close()
+    reference = Path(__file__).resolve().parents[2] / "scripts/test/rust-affinity-reference.mjs"
+    subprocess.run(["node", reference], input=json.dumps(dict(cases=cases, digest=digest)),
+                   text=True, check=True, timeout=15, env={"PATH": os.environ["PATH"]})
+
+
+def main(backup, affinity=False):
     with tempfile.TemporaryDirectory() as tmp, LocalServer((HOST, 0), Fixture) as server:
         directory = Path(tmp)
         key = secrets.token_hex(24)
@@ -305,6 +360,9 @@ def main(backup):
                         break
                     except ConnectionRefusedError:
                         time.sleep(.05)
+                if affinity:
+                    compare_affinity(key, db)
+                    return
                 initial = usage_count(db)
                 exercise(key, server, process.pid)
                 short_json_batches(key, server, process.pid)
@@ -316,4 +374,4 @@ def main(backup):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), "--affinity" in sys.argv[2:])

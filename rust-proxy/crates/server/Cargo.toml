@@ -20,10 +20,10 @@ tower-http.workspace = true
 
 tracing.workspace = true
 uuid.workspace = true
+hex.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true
 rusqlite.workspace = true
-hex.workspace = true
-sha2.workspace = true
 tower = { version = "0.5.3", features = ["util"] }

@@ -457,6 +457,41 @@ async fn kiro_quota_guard_distinguishes_missing_usage_transient_failure_and_paym
     take(&seen);
 }
 #[tokio::test]
+async fn cloud_code_distinguishes_quota_from_burst_without_disclosing_body() {
+    use omniroute_core::error::UpstreamClass;
+    let cases = [
+        ("Individual quota reached", UpstreamClass::Quota),
+        (
+            "Quota exhausted, reset after 0s",
+            UpstreamClass::RateLimited,
+        ),
+        ("Too many requests per minute", UpstreamClass::RateLimited),
+    ];
+    let (url, seen) = listener(
+        cases
+            .iter()
+            .map(|(message, _)| Reply {
+                status: 429,
+                ..Reply::json(
+                    json!({"error":{"message":message,"details":[{"retryDelay":"3.5s"}]}}),
+                )
+            })
+            .collect(),
+    );
+    let p = AntigravityProvider::fixture(client(), &url);
+    for (message, expected) in cases {
+        let error = p
+            .execute(&conn(p.kind()), "gemini-fixture", &prompt())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.class(), expected);
+        assert_eq!(error.retry_after(), Some(Duration::from_millis(3500)));
+        assert!(!error.to_string().contains(message));
+        take(&seen);
+    }
+}
+#[tokio::test]
 async fn cloud_code_envelope_and_native_function_are_preserved_without_private_parts() {
     let reply = Reply::sse(&[
         json!({"response":{"candidates":[{"content":{"parts":[{"thought":true,"text":"thought"},{"text":"visible"},{"functionCall":{"name":"lookup","args":{"city":"Banjarmasin"}}}]},"finishReason":"STOP"}],
