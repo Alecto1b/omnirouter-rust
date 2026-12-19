@@ -3,7 +3,74 @@ use super::{
     entries, json, metadata, safe_model, wildcard,
 };
 
-type Names = BTreeMap<String, String>;
+struct Alias {
+    order: usize,
+    target: Option<String>,
+    glob: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Aliases(BTreeMap<String, Alias>);
+
+impl Aliases {
+    pub(super) fn models(&self) -> impl Iterator<Item = &str> {
+        self.0.values().filter_map(|alias| alias.target.as_deref())
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Alias> {
+        if !safe_model(name) || name.contains('/') {
+            return None;
+        }
+        self.0.get(name).or_else(|| {
+            self.0
+                .iter()
+                .filter(|(pattern, alias)| {
+                    alias.glob && omniroute_routing::exposure_match(name, pattern)
+                })
+                .max_by_key(|(pattern, alias)| {
+                    (specificity(pattern), std::cmp::Reverse(alias.order))
+                })
+                .map(|(_, alias)| alias)
+        })
+    }
+
+    fn add_tiers(&mut self, models: Vec<String>) {
+        let ids: BTreeSet<_> = models
+            .iter()
+            .map(String::as_str)
+            .filter(|id| safe_model(id))
+            .collect();
+        for suffix in ["-high", "-medium", "-low"] {
+            for id in &ids {
+                if let Some(base) = id.strip_suffix(suffix)
+                    && !base.is_empty()
+                    && !ids.contains(base)
+                    && !self.0.contains_key(base)
+                {
+                    self.0.insert(
+                        base.into(),
+                        Alias {
+                            order: 0,
+                            target: Some(format!("antigravity/{id}")),
+                            glob: false,
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn specificity(pattern: &str) -> i32 {
+    pattern
+        .bytes()
+        .map(|b| match b {
+            b'*' => -49,
+            b'?' => -4,
+            _ => 11,
+        })
+        .sum()
+}
 
 #[derive(PartialEq)]
 pub(crate) struct Target {
@@ -32,32 +99,46 @@ fn connection_filter(step: &Value) -> Option<Vec<String>> {
     }
 }
 
-pub(super) async fn aliases(runtime: &Runtime) -> Result<Names, AppError> {
-    let rows = runtime.app.db.key_values("modelAliases").await?;
-    Ok(rows
+fn alias_target(v: &Value) -> Option<String> {
+    let (provider, id) = match v.as_str() {
+        Some(s) => s.trim().split_once('/')?,
+        None => (v["provider"].as_str()?, v["model"].as_str()?),
+    };
+    let canonical = canonical_provider(provider);
+    (safe_model(id) && canonical.parse::<super::ProviderKind>().is_ok())
+        .then(|| format!("{canonical}/{id}"))
+}
+
+pub(super) async fn aliases(runtime: &Runtime) -> Result<Aliases, AppError> {
+    let mut aliases = Aliases::default();
+    for (order, (name, value)) in runtime
+        .app
+        .db
+        .model_aliases()
+        .await?
         .into_iter()
-        .filter_map(|(name, raw)| {
-            if !safe_model(&name) || name.contains('/') {
-                return None;
-            }
-            let v: Value = serde_json::from_str(&raw).ok()?;
-            let (provider, id) = match v.as_str() {
-                Some(s) => s.trim().split_once('/')?,
-                None => (v["provider"].as_str()?, v["model"].as_str()?),
-            };
-            let canonical = canonical_provider(provider);
-            if !safe_model(id) || canonical.parse::<super::ProviderKind>().is_err() {
-                return None;
-            }
-            Some((name, format!("{canonical}/{id}")))
-        })
-        .collect())
+        .enumerate()
+    {
+        if name.contains('/') || !safe_model(&name.replace(['*', '?'], "x")) {
+            continue;
+        }
+        let order = aliases.0.get(&name).map_or(order, |old| old.order);
+        aliases.0.insert(
+            name,
+            Alias {
+                order,
+                target: alias_target(&value),
+                glob: value.is_string(),
+            },
+        );
+    }
+    Ok(aliases)
 }
 
 struct Routes<'a> {
     combos: BTreeMap<String, Value>,
     allowed: Option<Vec<String>>,
-    aliases: Names,
+    aliases: Aliases,
     key: Option<&'a KeyPolicy>,
 }
 
@@ -80,10 +161,12 @@ impl<'a> Routes<'a> {
         } else {
             db.routing_combos().await?.into_iter().collect()
         };
+        let mut aliases = aliases(runtime).await?;
+        aliases.add_tiers(db.active_antigravity_models().await?);
         Ok(Self {
             combos,
             allowed,
-            aliases: aliases(runtime).await?,
+            aliases,
             key,
         })
     }
@@ -104,7 +187,10 @@ impl<'a> Routes<'a> {
         {
             return None;
         }
-        let target = self.aliases.get(name).map_or(name, String::as_str);
+        let target = match self.aliases.lookup(name) {
+            Some(alias) => alias.target.as_deref()?,
+            None => name,
+        };
         let mut matches = available.iter().filter(|e| {
             e.id == target || e.canonical == target || (!target.contains('/') && e.raw == target)
         });
@@ -240,7 +326,7 @@ pub(crate) async fn targets(
     if combo && !routes.allowed(name) {
         return Err(AppError::Forbidden);
     }
-    if !combo && !routes.aliases.contains_key(model) && !bare_codex(model) {
+    if !combo && routes.aliases.lookup(model).is_none() && !bare_codex(model) {
         return Ok(None);
     }
     let available = entries(runtime, key, true, None).await?;

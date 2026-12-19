@@ -20,6 +20,46 @@ impl Db {
         }).await
     }
 
+    pub async fn model_aliases(&self) -> Result<Vec<(String, Value)>, DbError> {
+        self.read(|c| {
+            let mut query = c.prepare_cached(
+                "SELECT key, value FROM key_value WHERE namespace='modelAliases'
+                 UNION ALL
+                 SELECT j.key, json_quote(j.value) FROM key_value k, json_each(k.value) j
+                 WHERE k.namespace='settings' AND k.key='modelAliases' AND json_type(k.value)='object'
+                 UNION ALL
+                 SELECT j.value ->> 'pattern', j.value -> 'target' FROM key_value k, json_each(k.value) j
+                 WHERE k.namespace='settings' AND k.key='wildcardAliases' AND json_type(k.value)='array'
+                 AND j.type='object' AND json_type(j.value,'$.pattern')='text' AND json_type(j.value,'$.target')='text'",
+            )?;
+            let mut rows = query.query([])?;
+            let mut aliases = Vec::new();
+            while let Some(row) = rows.next()? {
+                let raw: String = row.get(1)?;
+                if let Ok(target) = serde_json::from_str(&raw) {
+                    aliases.push((row.get(0)?, target));
+                }
+            }
+            Ok(aliases)
+        }).await
+    }
+
+    pub async fn active_antigravity_models(&self) -> Result<Vec<String>, DbError> {
+        self.read(|c| {
+            let mut query = c.prepare_cached(
+                "SELECT CASE m.type WHEN 'text' THEN m.value ELSE m.value ->> 'id' END
+                 FROM provider_connections p JOIN key_value k ON k.key=p.provider || ':' || p.id,
+                 json_each(k.value) m WHERE p.provider IN ('antigravity','agy') AND p.is_active=1
+                 AND k.namespace='syncedAvailableModels' AND (m.type='text' OR
+                 (m.type='object' AND json_type(m.value,'$.id')='text'))",
+            )?;
+            Ok(query
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?)
+        })
+        .await
+    }
+
     pub async fn routing_combos(&self) -> Result<Vec<(String, Value)>, DbError> {
         self.read(|c| {
             let mut query = c.prepare_cached(

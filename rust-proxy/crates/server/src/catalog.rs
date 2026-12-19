@@ -48,6 +48,7 @@ fn canonical_provider(prefix: &str) -> &str {
     match prefix {
         "kr" => "kiro",
         "cx" => "codex",
+        "agy" => "antigravity",
         other => other,
     }
 }
@@ -121,7 +122,7 @@ pub(crate) async fn entries(
                 .map(move |row| (provider.clone(), None, row.clone(), false))
         })
         .collect();
-    for target in combo::aliases(runtime).await?.into_values() {
+    for target in combo::aliases(runtime).await?.models() {
         if let Some((provider, raw)) = target.split_once('/')
             && candidate(raw)
             && !sources
