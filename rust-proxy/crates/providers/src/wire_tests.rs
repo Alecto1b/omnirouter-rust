@@ -615,6 +615,253 @@ async fn reasoning_summary_is_requested_with_effort_and_forwarded() {
     }
 }
 #[tokio::test]
+async fn parity_kiro_never_publishes_incomplete_tool_wrappers() {
+    let frames = [
+        frame("assistantResponseEvent", json!({"content":"partial"})),
+        frame(
+            "toolUseEvent",
+            json!({"name":"tool_call","toolUseId":"a","input":"{\"name\":\"read\""}),
+        ),
+        frame("messageStopEvent", json!({})),
+    ]
+    .concat();
+    let (url, seen) = listener(vec![Reply::bytes(
+        "application/vnd.amazon.eventstream",
+        frames,
+    )]);
+    let p = KiroProvider::fixture(client(), &url);
+    let mut req = prompt();
+    req.stream = true;
+    let ProviderResponse::Stream(s) = p.execute(&conn(p.kind()), "m", &req).await.unwrap() else {
+        panic!()
+    };
+    let chunks = s.collect::<Vec<_>>().await;
+    take(&seen);
+    assert!(chunks.last().unwrap().is_err());
+    assert!(
+        chunks
+            .iter()
+            .flatten()
+            .flat_map(|c| &c.choices)
+            .all(|c| c.delta.tool_calls.is_none() && c.finish_reason.is_none())
+    );
+}
+
+#[tokio::test]
+async fn parity_kiro_buffers_wrappers_while_direct_calls_stream() {
+    let frames = [
+        frame(
+            "toolUseEvent",
+            json!({"name":"tool_call","toolUseId":"a","input":"{\"name\":\"read\""}),
+        ),
+        frame(
+            "toolUseEvent",
+            json!({"name":"list","toolUseId":"b","input":{}}),
+        ),
+        frame(
+            "toolUseEvent",
+            json!({"name":"tool_call","toolUseId":"a","input":",\"arguments\":{}}"}),
+        ),
+        frame("messageStopEvent", json!({})),
+    ]
+    .concat();
+    let (url, seen) = listener(vec![Reply::bytes(
+        "application/vnd.amazon.eventstream",
+        frames,
+    )]);
+    let p = KiroProvider::fixture(client(), &url);
+    let ProviderResponse::Json(r) = p.execute(&conn(p.kind()), "m", &prompt()).await.unwrap()
+    else {
+        panic!()
+    };
+    take(&seen);
+    let calls = r.choices[0].message.tool_calls.as_ref().unwrap();
+    assert_eq!(
+        calls.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        ["b", "a"]
+    );
+    assert_eq!(calls[1].function.name, "tool_call");
+    assert_eq!(
+        serde_json::from_str::<Value>(&calls[1].function.arguments).unwrap(),
+        json!({"name":"read","arguments":{}})
+    );
+}
+
+#[tokio::test]
+async fn parity_kiro_parallel_calls_keep_arguments_and_cache_usage_separate() {
+    let frames = [
+        frame(
+            "reasoningContentEvent",
+            json!({"reasoningText":{"text":"plan"}}),
+        ),
+        frame(
+            "toolUseEvent",
+            json!([
+                {"toolUseId":"a","name":"read","input":"{\"file\":"},
+                {"toolUseId":"b","name":"read","input":{"file":"draft"}}
+            ]),
+        ),
+        frame(
+            "toolUseEvent",
+            json!({"toolUseId":"a","name":"read","input":"\"one\"}"}),
+        ),
+        frame(
+            "toolUseEvent",
+            json!({"toolUseId":"b","name":"read","input":{"file":"two"}}),
+        ),
+        frame("messageStopEvent", json!({})),
+        frame("metricsEvent", json!({"inputTokens":17,"outputTokens":3})),
+        frame(
+            "metadataEvent",
+            json!({"usage":{"cache_read_input_tokens":8}}),
+        ),
+    ]
+    .concat();
+    let (url, seen) = listener(vec![Reply::bytes(
+        "application/vnd.amazon.eventstream",
+        frames,
+    )]);
+    let p = KiroProvider::fixture(client(), &url);
+    let mut req = prompt();
+    req.stream = true;
+    let ProviderResponse::Stream(s) = p.execute(&conn(p.kind()), "m", &req).await.unwrap() else {
+        panic!()
+    };
+    let chunks: Vec<_> = s.map(|c| c.unwrap()).collect().await;
+    take(&seen);
+    let choices: Vec<_> = chunks.iter().flat_map(|c| &c.choices).collect();
+    assert_eq!(choices[1].delta.reasoning_content.as_deref(), Some("plan"));
+    let calls: Vec<_> = choices
+        .iter()
+        .flat_map(|c| c.delta.tool_calls.iter().flatten())
+        .collect();
+    for (index, id, file) in [(0, "a", "one"), (1, "b", "two")] {
+        let parts: Vec<_> = calls.iter().filter(|c| c.index == index).collect();
+        assert_eq!(
+            parts
+                .iter()
+                .filter_map(|c| c.id.as_deref())
+                .collect::<Vec<_>>(),
+            [id]
+        );
+        let args: String = parts
+            .iter()
+            .filter_map(|c| c.function.as_ref()?.arguments.as_deref())
+            .collect();
+        assert_eq!(
+            serde_json::from_str::<Value>(&args).unwrap(),
+            json!({"file":file})
+        );
+    }
+    assert_eq!(
+        choices.last().unwrap().finish_reason,
+        Some(FinishReason::ToolCalls)
+    );
+    assert_eq!(chunks.iter().filter(|c| c.usage.is_some()).count(), 1);
+    let usage = chunks.last().unwrap().usage.as_ref().unwrap();
+    assert_eq!(usage.total_tokens, 20);
+    assert_eq!(
+        usage.prompt_tokens_details.as_ref().unwrap().cached_tokens,
+        8
+    );
+}
+
+#[tokio::test]
+async fn parity_kiro_estimates_use_context_window_and_utf16_content_only() {
+    let frames = [
+        frame(
+            "reasoningContentEvent",
+            json!({"reasoningText":{"text":"native reasoning"}}),
+        ),
+        frame(
+            "assistantResponseEvent",
+            json!({"content":"日本語の回答です"}),
+        ),
+        frame(
+            "metadataEvent",
+            json!({"usage":{"cacheReadInputTokens":14}}),
+        ),
+        frame("contextUsageEvent", json!({"contextUsagePercentage":1})),
+        frame("meteringEvent", json!({})),
+    ]
+    .concat();
+    let (url, seen) = listener(vec![Reply::bytes(
+        "application/vnd.amazon.eventstream",
+        frames,
+    )]);
+    let p = KiroProvider::fixture(client(), &url);
+    let ProviderResponse::Json(r) = p
+        .execute(&conn(p.kind()), "claude-sonnet-5", &prompt())
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    take(&seen);
+    let usage = r.usage.unwrap();
+    assert_eq!((usage.total_tokens, usage.completion_tokens), (10000, 2));
+    assert_eq!(usage.prompt_tokens_details.unwrap().cached_tokens, 14);
+}
+
+#[tokio::test]
+async fn parity_cloud_code_parallel_tools_thought_and_outer_usage_survive_length_stop() {
+    let (url, seen) = listener(vec![Reply::sse(&[
+        json!({"response":{"candidates":[{"content":{"parts":[
+            {"thought":true,"text":"plan","thoughtSignature":"private","functionCall":{"id":"a","name":"read","args":{"file":1}}},
+            {"functionCall":{"id":"b","name":"read","args":"{\"file\":2}"}}
+        ]},"finishReason":"MAX_TOKENS"}]},"usageMetadata":{"promptTokenCount":10,"thoughtsTokenCount":2,"totalTokenCount":19}}),
+    ])]);
+    let p = AntigravityProvider::fixture(client(), &url);
+    let ProviderResponse::Json(r) = p.execute(&conn(p.kind()), "m", &prompt()).await.unwrap()
+    else {
+        panic!()
+    };
+    take(&seen);
+    let choice = &r.choices[0];
+    assert_eq!(choice.finish_reason, Some(FinishReason::Length));
+    assert!(choice.message.content.is_none());
+    let calls = choice.message.tool_calls.as_ref().unwrap();
+    assert_eq!(
+        calls.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert_eq!(calls[1].function.arguments, r#"{"file":2}"#);
+    assert_eq!(choice.message.reasoning_content.as_deref(), Some("plan"));
+    let usage = r.usage.unwrap();
+    assert_eq!(usage.completion_tokens, 9);
+    assert_eq!(usage.completion_tokens_details.unwrap().reasoning_tokens, 2);
+}
+
+#[tokio::test]
+async fn parity_cloud_code_rejects_truncated_usage_or_wrapped_error_after_candidate() {
+    let replies = ["data: {\"usageMetadata\":", "data: {\"response\":{\"error\":{\"code\":503}}}\n\n"].map(|tail| {
+        let mut reply = Reply::sse(&[json!({"response":{"candidates":[{"content":{"parts":[{"text":"partial"}]},"finishReason":"STOP"}]}})]);
+        reply.bytes.extend_from_slice(tail.as_bytes());
+        reply
+    });
+    let (url, seen) = listener(replies.into());
+    let p = AntigravityProvider::fixture(client(), &url);
+    let mut req = prompt();
+    req.stream = true;
+    for _ in 0..2 {
+        let ProviderResponse::Stream(s) = p.execute(&conn(p.kind()), "m", &req).await.unwrap()
+        else {
+            panic!()
+        };
+        let chunks = s.collect::<Vec<_>>().await;
+        take(&seen);
+        assert!(chunks.last().unwrap().is_err());
+        assert!(
+            chunks
+                .iter()
+                .flatten()
+                .flat_map(|c| &c.choices)
+                .all(|c| c.finish_reason.is_none())
+        );
+    }
+}
+
+#[tokio::test]
 async fn kiro_reasoning_events_become_reasoning_content() {
     let frames = [
         frame(

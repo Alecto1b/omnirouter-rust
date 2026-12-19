@@ -1,10 +1,12 @@
 //! ChatGPT Codex Responses transport. Refresh grants are presented once, with no
 //! scope (a scope can invalidate sibling token families); rotation is committed
 //! by the routing layer with a compare-and-set.
+use super::identity::{self, TurnOrigins, session_id};
 use crate::native::{self, Event, SseProtocol};
 use crate::public_creds::PublicCred;
 use async_trait::async_trait;
 use omniroute_core::{error::UpstreamError, types::*};
+use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -21,6 +23,7 @@ pub struct CodexProvider {
     client_version: String,
     endpoint: String,
     issuer: String,
+    origins: TurnOrigins,
 }
 impl CodexProvider {
     pub fn new(client: reqwest::Client, version: Option<String>) -> Self {
@@ -36,26 +39,15 @@ impl CodexProvider {
             client_version,
             endpoint: ENDPOINT.into(),
             issuer: ISSUER.into(),
+            origins: TurnOrigins::default(),
         }
     }
-    fn user_agent(&self) -> String {
-        format!(
-            "codex-cli/{} (Windows 10.0.26200; x64)",
-            self.client_version
-        )
+    fn user_agent(version: &str) -> String {
+        format!("codex-cli/{version} (Windows 10.0.26200; x64)")
     }
 }
 
-fn session_id(raw: &str) -> Option<&str> {
-    let id = raw.trim();
-    ((1..=200).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-')))
-    .then_some(id)
-}
-
-fn account_id(c: &ProviderConnection) -> Option<&str> {
+pub(super) fn account_id(c: &ProviderConnection) -> Option<&str> {
     native::property(c, "workspaceId")
         .or_else(|| native::property(c, "accountId"))
         .or_else(|| native::property(c, "chatgptAccountId"))
@@ -452,31 +444,71 @@ impl ProviderExecutor for CodexProvider {
         model: &str,
         request: &ChatCompletionRequest,
     ) -> Result<ProviderResponse, UpstreamError> {
+        self.send(c, model, request, None).await
+    }
+    async fn execute_with_headers(
+        &self,
+        c: &ProviderConnection,
+        model: &str,
+        request: &ChatCompletionRequest,
+        headers: &HeaderMap,
+    ) -> Result<ProviderResponse, UpstreamError> {
+        self.send(c, model, request, Some(headers)).await
+    }
+    async fn refresh(&self, c: &ProviderConnection) -> Result<RefreshedTokens, UpstreamError> {
+        self.refresh_access(c).await
+    }
+}
+impl CodexProvider {
+    async fn send(
+        &self,
+        c: &ProviderConnection,
+        model: &str,
+        request: &ChatCompletionRequest,
+        incoming: Option<&HeaderMap>,
+    ) -> Result<ProviderResponse, UpstreamError> {
         let account = account_id(c);
+        let version = incoming
+            .and_then(identity::client_version)
+            .unwrap_or(&self.client_version);
+        let mut payload = body(model, request, account)?;
+        let mut headers = HeaderMap::new();
+        if let Some(id) = account.and_then(session_id)
+            && let Ok(value) = id.parse()
+        {
+            headers.insert("session_id", value);
+        }
+        if let Some(client) = incoming {
+            identity::apply(c, request, client, &mut payload, &mut headers);
+            self.origins.echo(c, client, &mut headers);
+        }
         let mut req = self
             .client
             .post(&self.endpoint)
             .bearer_auth(native::token(c, self.kind())?)
             .header("accept", "text/event-stream")
-            .header("version", &self.client_version)
+            .header("version", version)
             .header("openai-beta", "responses_websockets=2026-02-06")
-            .header("user-agent", self.user_agent())
+            .header("user-agent", Self::user_agent(version))
             .header("originator", ORIGINATOR)
-            .json(&body(model, request, account)?);
+            .headers(headers)
+            .json(&payload);
         if let Some(id) = account {
             req = req.header("chatgpt-account-id", id);
         }
-        if let Some(id) = account.and_then(session_id) {
-            req = req.header("session_id", id);
+        let response = native::response(req, self.kind()).await?;
+        let response_headers = response.headers().clone();
+        let stream = native::sse(response, Responses::default(), native::Chunks::new(request))?;
+        let output = native::deliver(request, stream).await?;
+        if let Some(client) = incoming {
+            self.origins.record(c, client, &response_headers);
         }
-        let stream = native::sse(
-            native::response(req, self.kind()).await?,
-            Responses::default(),
-            native::Chunks::new(request),
-        )?;
-        native::deliver(request, stream).await
+        Ok(output)
     }
-    async fn refresh(&self, c: &ProviderConnection) -> Result<RefreshedTokens, UpstreamError> {
+    async fn refresh_access(
+        &self,
+        c: &ProviderConnection,
+    ) -> Result<RefreshedTokens, UpstreamError> {
         let token = native::refresh_token(c, self.kind())?;
         let default_id = PublicCred::CodexId.resolve_public_cred();
         let id = native::property(c, "clientId").unwrap_or(&default_id);
@@ -485,7 +517,7 @@ impl ProviderExecutor for CodexProvider {
             self.client
                 .post(&self.issuer)
                 .header("content-type", "application/x-www-form-urlencoded")
-                .header("user-agent", self.user_agent())
+                .header("user-agent", Self::user_agent(&self.client_version))
                 .header("originator", ORIGINATOR)
                 .body(native::form(&[
                     ("grant_type", "refresh_token"),
@@ -498,6 +530,24 @@ impl ProviderExecutor for CodexProvider {
 }
 
 #[cfg(test)]
+#[test]
+fn interleaved_arguments_keep_their_chat_indices_and_ignore_done_duplicates() {
+    let mut parser = Responses::default();
+    for idx in [2, 4] {
+        parser.event(&json!({"type":"response.output_item.added","output_index":idx,"item":{"type":"function_call","call_id":format!("id-{idx}"),"name":"echo"}})).unwrap();
+    }
+    for (idx, expected, part) in [(4, 1, "["), (2, 0, "{"), (4, 1, "]"), (2, 0, "}")] {
+        let events=parser.event(&json!({"type":"response.function_call_arguments.delta","output_index":idx,"delta":part})).unwrap();
+        assert!(
+            matches!(events.as_slice(), [Event::Tool{index,args:Some(value),..}] if *index==expected && value==part)
+        );
+    }
+    for (idx, args) in [(4, "[]"), (2, "{}")] {
+        assert!(parser.event(&json!({"type":"response.function_call_arguments.done","output_index":idx,"arguments":args})).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
 impl CodexProvider {
     pub(crate) fn fixture(client: reqwest::Client, url: &str) -> Self {
         native::assert_fixture_origin(url);
@@ -506,6 +556,7 @@ impl CodexProvider {
             client_version: "test".into(),
             endpoint: format!("{url}/responses"),
             issuer: format!("{url}/token"),
+            origins: TurnOrigins::default(),
         }
     }
 }

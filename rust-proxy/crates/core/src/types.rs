@@ -400,6 +400,16 @@ pub trait ProviderExecutor: Send + Sync {
         request: &ChatCompletionRequest,
     ) -> Result<ProviderResponse, UpstreamError>;
 
+    async fn execute_with_headers(
+        &self,
+        connection: &ProviderConnection,
+        upstream_model: &str,
+        request: &ChatCompletionRequest,
+        _headers: &reqwest::header::HeaderMap,
+    ) -> Result<ProviderResponse, UpstreamError> {
+        self.execute(connection, upstream_model, request).await
+    }
+
     async fn refresh(
         &self,
         connection: &ProviderConnection,

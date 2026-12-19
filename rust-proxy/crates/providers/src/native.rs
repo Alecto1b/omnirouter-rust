@@ -449,6 +449,7 @@ pub(crate) fn sse(
                 if out.ended{break 'body;}
             }
         }
+        if decoder.has_pending_data() { Err(protocol("truncated upstream SSE event"))?; }
         if !out.ended{for chunk in out.translate(codec.finish()?)?{yield chunk;}}
         if !out.ended{Err(protocol("upstream stream ended before completion"))?;}
     }))

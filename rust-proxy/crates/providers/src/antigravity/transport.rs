@@ -324,22 +324,25 @@ impl SseProtocol for CloudCode {
         Ok(self.terminal.take().map(Event::End).into_iter().collect())
     }
     fn event(&mut self, v: &Value) -> Result<Vec<Event>, UpstreamError> {
-        if v.get("error").is_some() {
+        let r = v.get("response").unwrap_or(v);
+        if v.get("error").is_some() || r.get("error").is_some() {
             return Err(native::protocol("Cloud Code request failed"));
         }
-        let r = v.get("response").unwrap_or(v);
         let mut out = Vec::new();
-        if let Some(u) = r.get("usageMetadata") {
+        if let Some(u) = r.get("usageMetadata").or_else(|| v.get("usageMetadata")) {
             let input = u["promptTokenCount"].as_u64().unwrap_or(0);
             let thinking = u["thoughtsTokenCount"].as_u64().unwrap_or(0);
-            let mut usage = native::usage(
-                input,
-                u["candidatesTokenCount"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .saturating_add(thinking),
-                u["totalTokenCount"].as_u64(),
-            );
+            let total = u["totalTokenCount"].as_u64();
+            let candidates = u["candidatesTokenCount"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .unwrap_or_else(|| {
+                    total
+                        .unwrap_or(0)
+                        .saturating_sub(input)
+                        .saturating_sub(thinking)
+                });
+            let mut usage = native::usage(input, candidates.saturating_add(thinking), total);
             usage.prompt_tokens_details = u["cachedContentTokenCount"]
                 .as_u64()
                 .map(|cached_tokens| PromptTokensDetails { cached_tokens });
@@ -375,6 +378,13 @@ impl SseProtocol for CloudCode {
             {
                 self.pending_signature = Some(sig.to_owned());
             }
+            if let Some(t) = p["text"].as_str().filter(|t| !t.is_empty()) {
+                out.push(if p["thought"] == true {
+                    Event::Summary(t.into())
+                } else {
+                    Event::Text(t.into())
+                });
+            }
             if let Some(f) = p.get("functionCall") {
                 let name = f["name"]
                     .as_str()
@@ -393,20 +403,17 @@ impl SseProtocol for CloudCode {
                     index: self.tools,
                     id: Some(id),
                     name: Some(name.to_owned()),
-                    args: Some(
-                        f.get("args")
-                            .cloned()
-                            .unwrap_or_else(|| json!({}))
-                            .to_string(),
-                    ),
+                    args: Some(match &f["args"] {
+                        Value::Null => "{}".into(),
+                        Value::String(s) if s.is_empty() => "{}".into(),
+                        Value::String(s) => match serde_json::from_str::<Value>(s) {
+                            Ok(v) if v.is_object() || v.is_array() => v.to_string(),
+                            _ => f["args"].to_string(),
+                        },
+                        args => args.to_string(),
+                    }),
                 });
                 self.tools += 1;
-            } else if let Some(t) = p["text"].as_str().filter(|t| !t.is_empty()) {
-                out.push(if p["thought"] == true {
-                    Event::Summary(t.into())
-                } else {
-                    Event::Text(t.into())
-                });
             }
         }
         if let Some(reason) = c["finishReason"].as_str() {

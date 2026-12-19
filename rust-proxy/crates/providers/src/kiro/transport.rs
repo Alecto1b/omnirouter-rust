@@ -11,7 +11,7 @@ use uuid::Uuid;
 const KIRO_RUNTIME: &str = "https://runtime.us-east-1.kiro.dev/generateAssistantResponse";
 const SOCIAL_REFRESH: &str = "https://prod.us-east-1.auth.desktop.kiro.dev/refreshToken";
 const PROFILE_REGIONS: [&str; 2] = ["us-east-1", "eu-central-1"];
-const ESTIMATED_CONTEXT_TOKENS: f64 = 200_000.0;
+const TOOL_WRAPPER: &str = "tool_call";
 const FALLBACK_400: [&str; 2] = [
     "profileArn is required for this request",
     "Improperly formed request",
@@ -164,16 +164,34 @@ struct Turn {
     tool_ids: Vec<String>,
 }
 #[derive(Default)]
+enum ToolInput {
+    #[default]
+    Empty,
+    Streamed,
+    WrapperText(String),
+    Object(String),
+}
+
+struct ToolState {
+    index: u32,
+    name: String,
+    input: ToolInput,
+}
+
+#[derive(Default)]
 struct AwsFrames {
     inline: Option<thinking::InlineThinkingSplitter>,
     tool_budget: usize,
-    calls: HashMap<String, (u32, String, Option<String>)>,
+    calls: HashMap<String, ToolState>,
+    direct_calls: u32,
     stopped: bool,
     metered: bool,
     recognized: bool,
     finish: Option<FinishReason>,
     context_percent: Option<f64>,
-    usage_seen: bool,
+    usage: Option<Usage>,
+    cached_tokens: Option<u64>,
+    content_length: u64,
     turn: Turn,
 }
 impl AwsFrames {
@@ -228,6 +246,9 @@ impl AwsFrames {
                 }
                 self.recognized = true;
                 if !t.is_empty() {
+                    if kind == "assistantResponseEvent" {
+                        self.content_length += t.encode_utf16().count() as u64;
+                    }
                     self.content(t, &mut out);
                 }
             }
@@ -254,7 +275,9 @@ impl AwsFrames {
             }
             "meteringEvent" => self.metered = true,
             "contextUsageEvent" => {
-                self.context_percent = v["contextUsagePercentage"].as_f64();
+                if let Some(pct) = v["contextUsagePercentage"].as_f64().filter(|p| *p > 0.0) {
+                    self.context_percent = Some(pct);
+                }
             }
             "metricsEvent" | "metadataEvent" => {
                 let m = v
@@ -266,15 +289,15 @@ impl AwsFrames {
                 let o = m["outputTokens"]
                     .as_u64()
                     .or(m["completion_tokens"].as_u64());
-                if i.is_some() || o.is_some() {
-                    let mut u = native::usage(i.unwrap_or(0), o.unwrap_or(0), None);
-                    u.prompt_tokens_details = m["cacheReadInputTokens"]
-                        .as_u64()
-                        .or(m["cacheReadTokens"].as_u64())
-                        .map(|cached_tokens| PromptTokensDetails { cached_tokens });
-                    self.usage_seen = true;
-                    out.push(Event::Usage(u));
+                if i.unwrap_or(0) > 0 || o.unwrap_or(0) > 0 {
+                    self.usage = Some(native::usage(i.unwrap_or(0), o.unwrap_or(0), None));
                 }
+                self.cached_tokens = m["cacheReadInputTokens"]
+                    .as_u64()
+                    .or(m["cacheReadTokens"].as_u64())
+                    .or(m["cache_read_input_tokens"].as_u64())
+                    .filter(|n| *n > 0)
+                    .or(self.cached_tokens);
             }
             _ => {}
         }
@@ -293,48 +316,72 @@ impl AwsFrames {
                 return Err(native::protocol("too many Kiro tool calls"));
             }
             let name = name.ok_or_else(|| native::protocol("missing Kiro tool name"))?;
-            let index = self.calls.len() as u32;
-            self.calls.insert(id.into(), (index, name.into(), None));
+            let index = self.direct_calls;
+            self.calls.insert(
+                id.into(),
+                ToolState {
+                    index,
+                    name: name.into(),
+                    input: ToolInput::Empty,
+                },
+            );
             self.turn.tool_ids.push(id.into());
-            out.push(Event::Tool {
-                index,
-                id: Some(id.into()),
-                name: Some(name.into()),
-                args: None,
-            });
+            if name != TOOL_WRAPPER {
+                self.direct_calls += 1;
+                out.push(Event::Tool {
+                    index,
+                    id: Some(id.into()),
+                    name: Some(name.into()),
+                    args: Some(String::new()),
+                });
+            }
         }
-        let (index, first, buffer) = self.calls.get_mut(id).expect("inserted");
-        if name.is_some_and(|s| s != first) {
+        let call = self.calls.get_mut(id).expect("inserted");
+        if name.is_some_and(|s| s != call.name) {
             return Err(native::protocol("Kiro tool name changed"));
         }
         let Some(v) = t.get("input") else {
             return Ok(());
         };
-        if let Some(s) = v.as_str() {
-            if buffer.is_some() {
-                return Err(native::protocol("mixed Kiro tool argument types"));
+        match v {
+            Value::String(s) if call.name == TOOL_WRAPPER => {
+                self.tool_budget = self.tool_budget.saturating_add(s.len());
+                match &mut call.input {
+                    ToolInput::Empty => call.input = ToolInput::WrapperText(s.clone()),
+                    ToolInput::WrapperText(buffer) => buffer.push_str(s),
+                    _ => return Err(native::protocol("mixed Kiro tool argument types")),
+                }
             }
-            out.push(Event::Tool {
-                index: *index,
-                id: None,
-                name: None,
-                args: Some(s.into()),
-            });
-            return Ok(());
+            Value::String(s) => {
+                if matches!(call.input, ToolInput::Object(_)) {
+                    return Err(native::protocol("mixed Kiro tool argument types"));
+                }
+                call.input = ToolInput::Streamed;
+                out.push(Event::Tool {
+                    index: call.index,
+                    id: None,
+                    name: None,
+                    args: Some(s.into()),
+                });
+            }
+            Value::Object(_) => {
+                match &call.input {
+                    ToolInput::Object(previous) => self.tool_budget -= previous.len(),
+                    ToolInput::Empty => {}
+                    _ => return Err(native::protocol("mixed Kiro tool argument types")),
+                }
+                let encoded = v.to_string();
+                self.tool_budget = self.tool_budget.saturating_add(encoded.len());
+                call.input = ToolInput::Object(encoded);
+            }
+            _ => return Err(native::protocol("invalid Kiro tool argument type")),
         }
-        if !v.is_object() {
-            return Err(native::protocol("invalid Kiro tool argument type"));
-        }
-        let encoded = v.to_string();
-        self.tool_budget -= buffer.as_ref().map_or(0, String::len);
-        self.tool_budget = self.tool_budget.saturating_add(encoded.len());
         if self.tool_budget > 4 * 1024 * 1024 {
             return Err(native::protocol("Kiro tool arguments exceed limit"));
         }
-        *buffer = Some(encoded);
         Ok(())
     }
-    fn finish(&mut self) -> Result<Vec<Event>, UpstreamError> {
+    fn finish(&mut self, model: &str) -> Result<Vec<Event>, UpstreamError> {
         if !self.stopped && !(self.recognized && self.metered) {
             return Err(native::protocol("incomplete Kiro event stream"));
         }
@@ -348,28 +395,58 @@ impl AwsFrames {
             None => {}
         }
         let tools = !self.calls.is_empty();
-        let mut calls: Vec<_> = self.calls.drain().map(|(_, v)| v).collect();
-        calls.sort_by_key(|v| v.0);
-        for (index, _, v) in calls {
-            if let Some(v) = v {
+        for id in &self.turn.tool_ids {
+            let call = self.calls.remove(id).expect("registered tool");
+            let args = match call.input {
+                ToolInput::Object(s) | ToolInput::WrapperText(s) => s,
+                _ if call.name == TOOL_WRAPPER => {
+                    return Err(native::protocol("missing Kiro wrapper arguments"));
+                }
+                _ => continue,
+            };
+            let index = if call.name == TOOL_WRAPPER {
+                let input: Value = serde_json::from_str(&args)
+                    .map_err(|_| native::protocol("invalid Kiro wrapper JSON"))?;
+                if input["name"].as_str().is_none_or(|s| s.trim().is_empty())
+                    || input.get("arguments").is_none()
+                {
+                    return Err(native::protocol("invalid Kiro wrapper arguments"));
+                }
+                let index = self.direct_calls;
+                self.direct_calls += 1;
                 out.push(Event::Tool {
                     index,
-                    id: None,
-                    name: None,
-                    args: Some(v),
+                    id: Some(id.clone()),
+                    name: Some(call.name),
+                    args: Some(String::new()),
                 });
-            }
+                index
+            } else {
+                call.index
+            };
+            out.push(Event::Tool {
+                index,
+                id: None,
+                name: None,
+                args: Some(args),
+            });
         }
-        if !self.usage_seen
-            && let Some(pct) = self.context_percent
-        {
-            let total = (pct.clamp(0.0, 100.0) * ESTIMATED_CONTEXT_TOKENS / 100.0) as u64;
-            let completion = ((self.turn.text.len() + self.turn.reasoning.len()) / 4).max(1) as u64;
-            out.push(Event::Usage(native::usage(
-                total.saturating_sub(completion),
-                completion,
-                None,
-            )));
+        let mut usage = self.usage.take().unwrap_or_else(|| {
+            let window = match model {
+                "claude-sonnet-5" => 1_000_000.0,
+                "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => 272_000.0,
+                _ => 200_000.0,
+            };
+            let total =
+                (self.context_percent.unwrap_or_default().min(100.0) * window / 100.0) as u64;
+            let completion = (self.content_length / 4).max(u64::from(self.content_length > 0));
+            native::usage(total.saturating_sub(completion), completion, None)
+        });
+        if usage.total_tokens > 0 || self.cached_tokens.is_some() {
+            usage.prompt_tokens_details = self
+                .cached_tokens
+                .map(|cached_tokens| PromptTokensDetails { cached_tokens });
+            out.push(Event::Usage(usage));
         }
         out.push(Event::End(self.finish.unwrap_or(if tools {
             FinishReason::ToolCalls
@@ -473,7 +550,7 @@ impl ProviderExecutor for KiroProvider {
                 }
             }
             if !decoder.is_empty() { Err(native::protocol("truncated Kiro event frame"))?; }
-            let terminal = out.translate(parser.finish()?)?;
+            let terminal = out.translate(parser.finish(&up.model)?)?;
             let t = &parser.turn;
             history.record_turn(&conversation, &t.reasoning, &t.signature, &t.redacted, &t.tool_ids, &t.text);
             for chunk in terminal { yield chunk; }

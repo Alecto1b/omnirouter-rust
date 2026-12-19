@@ -12,6 +12,10 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    pub fn has_pending_data(&self) -> bool {
+        self.has_data || self.line.starts_with(b"data:") || self.line == b"data"
+    }
+
     pub fn push_byte(&mut self, byte: u8) -> Result<Option<String>, &'static str> {
         if self.skip_lf {
             self.skip_lf = false;
