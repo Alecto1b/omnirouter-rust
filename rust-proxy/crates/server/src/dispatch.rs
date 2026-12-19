@@ -146,7 +146,7 @@ enum Next {
     Model(u16, Option<Duration>),
     Scope(QuotaScope, Duration),
 }
-fn classify(route: &Route, result: &Result<ProviderResponse, AppError>) -> Next {
+fn classify(route: &Route, result: &Result<ProviderReply, AppError>) -> Next {
     let Err(AppError::Upstream(e)) = result else {
         return Next::Done;
     };
@@ -211,7 +211,7 @@ fn classify(route: &Route, result: &Result<ProviderResponse, AppError>) -> Next 
         _ => Next::Done,
     }
 }
-fn is_limit(result: &Result<ProviderResponse, AppError>) -> bool {
+fn is_limit(result: &Result<ProviderReply, AppError>) -> bool {
     matches!(
         result,
         Err(AppError::Upstream(UpstreamError::Http {
@@ -221,7 +221,7 @@ fn is_limit(result: &Result<ProviderResponse, AppError>) -> bool {
     )
 }
 
-fn exhausted(result: &Result<ProviderResponse, AppError>) -> bool {
+fn exhausted(result: &Result<ProviderReply, AppError>) -> bool {
     matches!(
         result,
         Err(AppError::Upstream(UpstreamError::Http {
@@ -239,7 +239,7 @@ async fn across_accounts(
     key: Option<&KeyPolicy>,
     request: &ChatCompletionRequest,
     mut route: Route,
-) -> Result<ProviderResponse, AppError> {
+) -> Result<ProviderReply, AppError> {
     let mut last = Err(AppError::NoAvailableAccount(route.kind));
     let mut all_limited = true;
     let mut cooldown = None;
@@ -301,8 +301,11 @@ async fn across_accounts(
             upstream_model: route.upstream_model.clone(),
         };
         let started = std::time::Instant::now();
-        let result = attempt(runtime, headers, key, request, grant).await;
-        let result = observe(runtime, ticket, recovery, result).await;
+        let (body, codex_turn_state) = match attempt(runtime, headers, key, request, grant).await {
+            Ok(reply) => (Ok(reply.body), reply.codex_turn_state),
+            Err(error) => (Err(error), None),
+        };
+        let result = observe(runtime, ticket, recovery, body).await;
         let history = usage::Attempt {
             db: runtime.app.db.clone(),
             provider: route.kind,
@@ -312,7 +315,10 @@ async fn across_accounts(
             endpoint: uri.path().to_owned(),
             started,
         };
-        let result = history.record(result).await;
+        let result = history.record(result).await.map(|body| ProviderReply {
+            body,
+            codex_turn_state,
+        });
         if let Err(AppError::Upstream(e)) = &result {
             tracing::warn!(provider = route.kind.as_str(), status = e.client_status().as_u16(), class = ?e.class(), elapsed_ms = started.elapsed().as_millis(), "upstream attempt failed");
         }
@@ -432,7 +438,7 @@ pub(super) async fn run(
     uri: &Uri,
     key: Option<&KeyPolicy>,
     request: &ChatCompletionRequest,
-) -> Result<ProviderResponse, AppError> {
+) -> Result<ProviderReply, AppError> {
     if let Some(a) = &runtime.admission {
         let grant = a.authorize(headers, uri, request).await?;
         return attempt(runtime, headers, key, request, grant).await;
@@ -579,7 +585,7 @@ async fn attempt(
     key: Option<&KeyPolicy>,
     request: &ChatCompletionRequest,
     grant: Grant,
-) -> Result<ProviderResponse, AppError> {
+) -> Result<ProviderReply, AppError> {
     let production = runtime.admission.is_none();
     let may_refresh = production && runtime.app.config.token_refresh;
     if grant.upstream_model.trim().is_empty() || !grant.connection.is_active {

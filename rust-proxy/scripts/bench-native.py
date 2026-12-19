@@ -91,7 +91,8 @@ class Fixture(socketserver.BaseRequestHandler):
                 start = time.perf_counter()
                 if "fixture-slow" in body:
                     time.sleep(1.25)
-                conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {size}\r\n\r\n".encode())
+                extra = "x-codex-turn-state: minted\r\nSet-Cookie: private=fixture\r\n" if "fixture-state" in body else ""
+                conn.sendall(f"HTTP/1.1 200 OK\r\n{extra}Content-Type: {mime}\r\nContent-Length: {size}\r\n\r\n".encode())
                 for index, chunk in enumerate(chunks):
                     if index:
                         time.sleep(.002)
@@ -153,6 +154,10 @@ def request(key, path, payload=None, cancel=False, headers=None):
         first = elapsed()
         if reply.status != 200:
             return {"status": reply.status}
+        if payload and "fixture-state" in payload["messages"][0]["content"]:
+            expected = "minted" if payload["model"] == MODEL else None
+            assert reply.getheader("x-codex-turn-state") == expected
+            assert reply.getheader("set-cookie") is None
         if not payload or not payload["stream"]:
             return json.load(reply)
         times = []
@@ -196,6 +201,10 @@ def exercise(key, server, pid):
             assert result.get("choices", [{}])[0].get("message", {}).get("content") == "OK", result.get("status")
             durations.append(1000 * (time.perf_counter() - start))
         print(prefix, "cold/warm JSON ms", round(durations[0], 2), round(statistics.median(durations[1:]), 2))
+        state_reply = request(key, chat, payload("fixture-state", model=model), headers={"session-id": "pi:fixture"})
+        assert state_reply["choices"][0]["message"]["content"] == "OK"
+    assert isinstance(request(key, chat, payload("fixture-state fixture-long", True),
+                              headers={"session-id": "pi:fixture"}), list)
     print("parallel new_connections median_ms(headers text total p50 p95 p99 max) req/s fixture_ms")
     for width in (1, 4, 8):
         with concurrent.futures.ThreadPoolExecutor(width) as pool:

@@ -444,7 +444,7 @@ impl ProviderExecutor for CodexProvider {
         model: &str,
         request: &ChatCompletionRequest,
     ) -> Result<ProviderResponse, UpstreamError> {
-        self.send(c, model, request, None).await
+        Ok(self.send(c, model, request, None).await?.body)
     }
     async fn execute_with_headers(
         &self,
@@ -452,7 +452,7 @@ impl ProviderExecutor for CodexProvider {
         model: &str,
         request: &ChatCompletionRequest,
         headers: &HeaderMap,
-    ) -> Result<ProviderResponse, UpstreamError> {
+    ) -> Result<ProviderReply, UpstreamError> {
         self.send(c, model, request, Some(headers)).await
     }
     async fn refresh(&self, c: &ProviderConnection) -> Result<RefreshedTokens, UpstreamError> {
@@ -466,7 +466,7 @@ impl CodexProvider {
         model: &str,
         request: &ChatCompletionRequest,
         incoming: Option<&HeaderMap>,
-    ) -> Result<ProviderResponse, UpstreamError> {
+    ) -> Result<ProviderReply, UpstreamError> {
         let account = account_id(c);
         let version = incoming
             .and_then(identity::client_version)
@@ -497,13 +497,18 @@ impl CodexProvider {
             req = req.header("chatgpt-account-id", id);
         }
         let response = native::response(req, self.kind()).await?;
-        let response_headers = response.headers().clone();
+        let codex_turn_state = identity::TurnOrigins::turn_state(response.headers());
         let stream = native::sse(response, Responses::default(), native::Chunks::new(request))?;
-        let output = native::deliver(request, stream).await?;
-        if let Some(client) = incoming {
-            self.origins.record(c, client, &response_headers);
+        let body = native::deliver(request, stream).await?;
+        if let Some(client) = incoming
+            && let Some(state) = codex_turn_state.as_ref().and_then(|v| v.to_str().ok())
+        {
+            self.origins.record(c, client, state);
         }
-        Ok(output)
+        Ok(ProviderReply {
+            body,
+            codex_turn_state,
+        })
     }
     async fn refresh_access(
         &self,

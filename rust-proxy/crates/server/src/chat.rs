@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use axum::{
     Json,
     extract::{FromRequest, OriginalUri, Request, State},
-    http::{HeaderMap, Uri},
+    http::{HeaderMap, HeaderValue, Uri},
     response::{
         IntoResponse, Response,
         sse::{Event, Sse},
@@ -11,7 +11,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use omniroute_core::types::{
-    ChatCompletionRequest, ProviderConnection, ProviderResponse, StreamOptions,
+    ChatCompletionRequest, ProviderConnection, ProviderReply, ProviderResponse, StreamOptions,
 };
 use serde_json::json;
 use std::convert::Infallible;
@@ -97,12 +97,21 @@ pub(crate) async fn completions(
     let dispatch =
         async move { dispatch::run(&runtime, &headers, &uri, key.as_ref(), &request).await };
     if !stream {
-        let ProviderResponse::Json(response) = dispatch.await? else {
+        let reply = dispatch.await?;
+        let ProviderResponse::Json(response) = reply.body else {
             return Err(mode_mismatch());
         };
-        return Ok(Json(response).into_response());
+        return Ok(with_turn_state(Json(response), reply.codex_turn_state));
     }
     stream_response(dispatch, hide_usage).await
+}
+
+fn with_turn_state(body: impl IntoResponse, state: Option<HeaderValue>) -> Response {
+    let mut response = body.into_response();
+    if let Some(state) = state {
+        response.headers_mut().insert("x-codex-turn-state", state);
+    }
+    response
 }
 
 fn mode_mismatch() -> AppError {
@@ -110,19 +119,23 @@ fn mode_mismatch() -> AppError {
 }
 
 async fn stream_response(
-    dispatch: impl Future<Output = Result<ProviderResponse, AppError>> + Send + 'static,
+    dispatch: impl Future<Output = Result<ProviderReply, AppError>> + Send + 'static,
     hide_usage: bool,
 ) -> Result<Response, AppError> {
     let mut pending = Box::pin(async move {
-        match dispatch.await? {
-            ProviderResponse::Stream(stream) => Ok(stream),
+        let reply = dispatch.await?;
+        match reply.body {
+            ProviderResponse::Stream(stream) => Ok((stream, reply.codex_turn_state)),
             ProviderResponse::Json(_) => Err(mode_mismatch()),
         }
     });
-    let ready = timeout(Duration::from_secs(1), &mut pending)
-        .await
-        .ok()
-        .transpose()?;
+    let (ready, turn_state) = match timeout(Duration::from_secs(1), &mut pending).await {
+        Ok(result) => {
+            let (stream, state) = result?;
+            (Some(stream), state)
+        }
+        Err(_) => (None, None),
+    };
     let out = async_stream::stream! {
         let mut upstream = if let Some(stream) = ready {
             stream
@@ -133,7 +146,7 @@ async fn stream_response(
                 ));
                 match timeout(Duration::from_millis(1500), &mut pending).await {
                     Err(_) => continue,
-                    Ok(Ok(stream)) => break stream,
+                    Ok(Ok((stream, _))) => break stream,
                     Ok(Err(error)) => {
                         let body = json!({"error":{"message":"Upstream request failed",
                             "type":error.error_type(),"code":error.status().as_u16()}});
@@ -164,5 +177,5 @@ async fn stream_response(
         }
         yield Ok(Event::default().data("[DONE]"));
     };
-    Ok(Sse::new(out).into_response())
+    Ok(with_turn_state(Sse::new(out), turn_state))
 }

@@ -285,14 +285,13 @@ impl TurnOrigins {
             headers.insert(STATE, value);
         }
     }
-    pub(super) fn record(
-        &self,
-        c: &ProviderConnection,
-        incoming: &HeaderMap,
-        response: &HeaderMap,
-    ) {
-        if let Some(state) = header(response, STATE)
-            && let Some(key) = Self::key(c, incoming, state)
+    pub(super) fn turn_state(response: &HeaderMap) -> Option<reqwest::header::HeaderValue> {
+        let mut state = reqwest::header::HeaderValue::from_str(header(response, STATE)?).ok()?;
+        state.set_sensitive(true);
+        Some(state)
+    }
+    pub(super) fn record(&self, c: &ProviderConnection, incoming: &HeaderMap, state: &str) {
+        if let Some(key) = Self::key(c, incoming, state)
             && let Ok(mut cache) = self.0.lock()
         {
             cache.put(key, Instant::now());

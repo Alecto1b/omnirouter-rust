@@ -387,6 +387,11 @@ pub enum ProviderResponse {
     Json(ChatCompletionResponse),
 }
 
+pub struct ProviderReply {
+    pub body: ProviderResponse,
+    pub codex_turn_state: Option<reqwest::header::HeaderValue>,
+}
+
 #[async_trait]
 pub trait ProviderExecutor: Send + Sync {
     fn kind(&self) -> ProviderKind;
@@ -406,8 +411,11 @@ pub trait ProviderExecutor: Send + Sync {
         upstream_model: &str,
         request: &ChatCompletionRequest,
         _headers: &reqwest::header::HeaderMap,
-    ) -> Result<ProviderResponse, UpstreamError> {
-        self.execute(connection, upstream_model, request).await
+    ) -> Result<ProviderReply, UpstreamError> {
+        Ok(ProviderReply {
+            body: self.execute(connection, upstream_model, request).await?,
+            codex_turn_state: None,
+        })
     }
 
     async fn refresh(
