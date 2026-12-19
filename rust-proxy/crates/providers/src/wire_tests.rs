@@ -543,6 +543,142 @@ async fn cloud_code_distinguishes_quota_from_burst_without_disclosing_body() {
         take(&seen);
     }
 }
+fn history_call(id: &str, name: &str) -> Value {
+    json!({"type":"function","id":id,"function":{"name":name,"arguments":"{}"}})
+}
+
+#[tokio::test]
+async fn cloud_code_pairs_parallel_results_in_call_order_and_reserves_later_ids() {
+    let (url, seen) = listener(vec![Reply::sse(&[
+        json!({"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}),
+    ])]);
+    let provider = AntigravityProvider::fixture(client(), &url);
+    let req = serde_json::from_value(json!({"model":"fixture","messages":[
+        {"role":"user","content":"read"},
+        {"role":"assistant","tool_calls":[history_call("a","read"),history_call("cancelled","skip"),history_call("b","list")]},
+        {"role":"tool","tool_call_id":"b","content":"second"},
+        {"role":"tool","tool_call_id":"a","content":"{\"x\":1}"},
+        {"role":"assistant","tool_calls":[history_call("a","write"),history_call("a_occ2","move")]},
+        {"role":"tool","tool_call_id":"a","content":"third"},
+        {"role":"tool","tool_call_id":"a_occ2","content":"fourth"}
+    ]})).unwrap();
+    provider
+        .execute(&conn(provider.kind()), "gemini-fixture", &req)
+        .await
+        .unwrap();
+    let wire = take(&seen).json();
+    let turns = &wire["request"]["contents"];
+    for (index, ids) in [(1, ["a", "b"]), (3, ["a_occ3", "a_occ2"])] {
+        assert_eq!(turns[index]["parts"].as_array().unwrap().len(), 2);
+        for (slot, id) in ids.iter().enumerate() {
+            let call = &turns[index]["parts"][slot]["functionCall"];
+            let output = &turns[index + 1]["parts"][slot]["functionResponse"];
+            assert_eq!(call["id"], *id);
+            assert_eq!(output["id"], *id);
+            assert_eq!(output["name"], call["name"]);
+        }
+    }
+    assert_eq!(
+        turns[2]["parts"][0]["functionResponse"]["response"]["result"],
+        "{\"x\":1}"
+    );
+    assert_eq!(
+        turns[4]["parts"][0]["functionResponse"]["response"]["result"],
+        "third"
+    );
+}
+
+#[tokio::test]
+async fn cloud_code_replays_signatures_only_within_the_same_key() {
+    let signed = json!({"response":{"candidates":[{"content":{"parts":[{"functionCall":{"id":"a","name":"read","args":{}},"thoughtSignature":"fixture-signature"}]},"finishReason":"STOP"}]}});
+    let ok = json!({"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}});
+    let (url, seen) = listener(vec![
+        Reply::sse(&[signed]),
+        Reply::sse(std::slice::from_ref(&ok)),
+        Reply::sse(&[ok]),
+    ]);
+    let provider = AntigravityProvider::fixture(client(), &url);
+    let mut req = prompt();
+    req.history_scope = Some("key-a".into());
+    provider
+        .execute(&conn(provider.kind()), "gemini-fixture", &req)
+        .await
+        .unwrap();
+    take(&seen);
+    req.messages.extend(
+        serde_json::from_value::<Vec<ChatMessage>>(json!([
+            {"role":"assistant","tool_calls":[history_call("a","read")]},
+            {"role":"tool","tool_call_id":"a","content":"result"}
+        ]))
+        .unwrap(),
+    );
+    for scope in ["key-a", "key-b"] {
+        req.history_scope = Some(scope.into());
+        provider
+            .execute(&conn(provider.kind()), "gemini-fixture", &req)
+            .await
+            .unwrap();
+        let wire = take(&seen).json();
+        let signature = &wire["request"]["contents"][1]["parts"][0]["thoughtSignature"];
+        assert_eq!(signature == "fixture-signature", scope == "key-a");
+        if scope == "key-b"
+            && std::env::var("ANTIGRAVITY_ALLOW_SIGNATURE_BYPASS").as_deref() == Ok("0")
+        {
+            assert!(signature.is_null());
+        }
+    }
+}
+
+#[tokio::test]
+async fn cloud_code_rejects_overlapping_tool_ids_before_sending() {
+    let (url, seen) = listener(vec![Reply::status(500, "")]);
+    let provider = AntigravityProvider::fixture(client(), &url);
+    let req = serde_json::from_value(json!({"model":"fixture","messages":[
+        {"role":"user","content":"read"},
+        {"role":"assistant","tool_calls":[history_call("a","read"),history_call("a","list")]},
+        {"role":"tool","tool_call_id":"a","content":"result"}
+    ]}))
+    .unwrap();
+    let err = provider
+        .execute(&conn(provider.kind()), "gemini-fixture", &req)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.client_status().as_u16(), 400);
+    assert!(seen.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn kiro_late_results_become_text_instead_of_reusing_an_older_call() {
+    let (url, seen) = listener(vec![aws()]);
+    let provider = KiroProvider::fixture(client(), &url);
+    let req = serde_json::from_value(json!({"model":"fixture","messages":[
+        {"role":"user","content":"read"},
+        {"role":"assistant","tool_calls":[history_call("a","read")]},
+        {"role":"tool","tool_call_id":"a","content":"first"},
+        {"role":"assistant","content":"done"},
+        {"role":"tool","tool_call_id":"a","content":"late"}
+    ]}))
+    .unwrap();
+    provider
+        .execute(&conn(provider.kind()), "claude-sonnet-5", &req)
+        .await
+        .unwrap();
+    let wire = take(&seen).json();
+    let state = &wire["conversationState"];
+    assert_eq!(
+        state["history"][2]["userInputMessage"]["userInputMessageContext"]["toolResults"][0]["toolUseId"],
+        "a"
+    );
+    let current = &state["currentMessage"]["userInputMessage"];
+    assert_eq!(current["content"], "[Tool Result (a)]\nlate");
+    assert!(
+        current["userInputMessageContext"]
+            .get("toolResults")
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn cloud_code_envelope_and_native_function_are_preserved_without_private_parts() {
     let reply = Reply::sse(&[

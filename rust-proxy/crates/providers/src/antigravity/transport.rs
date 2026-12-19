@@ -8,7 +8,7 @@ use lru::LruCache;
 use omniroute_core::{error::UpstreamError, types::*};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     num::NonZeroUsize,
     sync::{Arc, Mutex},
 };
@@ -25,7 +25,8 @@ const CLI_VERSION: &str = "1.1.5";
 const SKIP_SIGNATURE: &str = "skip_thought_signature_validator";
 const DEFAULT_SYSTEM: &str = "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.\nYou are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.\n**Absolute paths only**\n**Proactiveness**";
 
-type Signatures = Arc<Mutex<LruCache<String, String>>>;
+type SignatureKey = (String, Option<String>, String);
+type Signatures = Arc<Mutex<LruCache<SignatureKey, String>>>;
 
 pub struct AntigravityProvider {
     client: reqwest::Client,
@@ -129,6 +130,52 @@ fn thinking_config(model: &str, req: &ChatCompletionRequest) -> Option<Value> {
     }
     Some(json!({"thinkingBudget":budget,"includeThoughts":include.unwrap_or(budget != 0)}))
 }
+struct ToolIds<'a> {
+    reserved: HashSet<&'a str>,
+    occurrences: HashMap<&'a str, usize>,
+}
+
+impl<'a> ToolIds<'a> {
+    fn validate(messages: &'a [ChatMessage]) -> Result<Self, UpstreamError> {
+        let mut pending = HashSet::new();
+        let mut reserved = HashSet::new();
+        for message in messages {
+            if message.role == Role::Assistant {
+                for call in message.tool_calls.iter().flatten() {
+                    if !pending.insert(call.id.as_str()) {
+                        return Err(native::invalid("overlapping tool calls with the same ID"));
+                    }
+                    reserved.insert(call.id.as_str());
+                }
+            } else if message.role == Role::Tool {
+                let id = message
+                    .tool_call_id
+                    .as_deref()
+                    .ok_or_else(|| native::invalid("missing tool call ID"))?;
+                pending.remove(id);
+            }
+        }
+        Ok(Self {
+            reserved,
+            occurrences: HashMap::new(),
+        })
+    }
+
+    fn allocate(&mut self, id: &'a str) -> String {
+        let occurrence = self.occurrences.entry(id).or_default();
+        loop {
+            *occurrence += 1;
+            if *occurrence == 1 {
+                return id.to_owned();
+            }
+            let candidate = format!("{id}_occ{occurrence}");
+            if !self.reserved.contains(candidate.as_str()) {
+                return candidate;
+            }
+        }
+    }
+}
+
 fn body(
     c: &ProviderConnection,
     model: &str,
@@ -139,61 +186,62 @@ fn body(
     let upstream = alias(model);
     let mut contents: Vec<Value> = Vec::new();
     let mut system = Vec::new();
-    let mut names = HashMap::new();
-    for m in &req.messages {
+    let mut ids = ToolIds::validate(&req.messages)?;
+    let allow_sentinel = std::env::var("ANTIGRAVITY_ALLOW_SIGNATURE_BYPASS").as_deref() != Ok("0");
+    for (index, m) in req.messages.iter().enumerate() {
         if matches!(m.role, Role::System | Role::Developer) {
             system.push(json!({"text":native::text(&m.content)?}));
             continue;
         }
-        let mut parts = Vec::new();
         if m.role == Role::Tool {
-            let id = m
-                .tool_call_id
-                .as_deref()
-                .ok_or_else(|| native::invalid("missing tool call ID"))?;
-            let result = native::text(&m.content)?;
-            let Some(name) = names.get(id).copied() else {
-                parts.push(json!({"text":format!("[Tool Result ({id})]\n{result}")}));
-                contents.push(json!({"role":"user","parts":parts}));
-                continue;
-            };
-            let raw = serde_json::from_str::<Value>(&result).unwrap_or(Value::String(result));
-            let resp = if raw.is_object() {
-                raw
-            } else {
-                json!({"result":raw})
-            };
-            parts.push(json!({"functionResponse":{"id":id,"name":name,"response":resp}}));
-        } else {
-            match &m.content {
-                Some(MessageContent::Text(s)) if !s.is_empty() => parts.push(json!({"text":s})),
-                Some(MessageContent::Parts(p)) => {
-                    for part in p {
-                        parts.push(match part {
-                            ContentPart::Text { text } => json!({"text":text}),
-                            ContentPart::ImageUrl { image_url } => {
-                                let (mime, data) = native::data_image(&image_url.url)?;
-                                json!({"inlineData":{"mimeType":mime,"data":data}})
-                            }
-                        });
-                    }
+            continue;
+        }
+        let mut parts = Vec::new();
+        let mut responses = Vec::new();
+        match &m.content {
+            Some(MessageContent::Text(s)) if !s.is_empty() => parts.push(json!({"text":s})),
+            Some(MessageContent::Parts(p)) => {
+                for part in p {
+                    parts.push(match part {
+                        ContentPart::Text { text } => json!({"text":text}),
+                        ContentPart::ImageUrl { image_url } => {
+                            let (mime, data) = native::data_image(&image_url.url)?;
+                            json!({"inlineData":{"mimeType":mime,"data":data}})
+                        }
+                    });
                 }
-                _ => {}
             }
-            for call in m.tool_calls.iter().flatten() {
+            _ => {}
+        }
+        if m.role == Role::Assistant
+            && let Some(calls) = &m.tool_calls
+        {
+            let results: HashMap<_, _> = req.messages[index + 1..]
+                .iter()
+                .take_while(|next| !matches!(next.role, Role::Assistant | Role::User))
+                .filter(|next| next.role == Role::Tool)
+                .filter_map(|next| Some((next.tool_call_id.as_deref()?, &next.content)))
+                .collect();
+            for call in calls {
+                let Some(result) = results.get(call.id.as_str()) else {
+                    continue;
+                };
+                let id = ids.allocate(&call.id);
                 let args: Value = serde_json::from_str(&call.function.arguments)
                     .map_err(|_| native::invalid("invalid tool call arguments"))?;
                 let signature = signatures
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get(&format!("{}:{}", c.id, call.id))
+                    .get(&(c.id.clone(), req.history_scope.clone(), call.id.clone()))
                     .cloned()
-                    .unwrap_or_else(|| SKIP_SIGNATURE.to_owned());
-                parts.push(json!({
-                    "functionCall":{"id":call.id,"name":call.function.name,"args":args},
-                    "thoughtSignature":signature,
-                }));
-                names.insert(call.id.as_str(), call.function.name.as_str());
+                    .or_else(|| allow_sentinel.then(|| SKIP_SIGNATURE.to_owned()));
+                let mut part =
+                    json!({"functionCall":{"id":id,"name":call.function.name,"args":args}});
+                if let Some(signature) = signature {
+                    part["thoughtSignature"] = Value::String(signature);
+                }
+                parts.push(part);
+                responses.push(json!({"functionResponse":{"id":id,"name":call.function.name,"response":{"result":result}}}));
             }
         }
         if parts.is_empty() {
@@ -211,6 +259,9 @@ fn body(
                 }
             }
             _ => contents.push(json!({"role":role,"parts":parts})),
+        }
+        if !responses.is_empty() {
+            contents.push(json!({"role":"user","parts":responses}));
         }
     }
     while contents.last().is_some_and(|c| c["role"] == "model") {
@@ -307,6 +358,7 @@ struct CloudCode {
     terminal: Option<FinishReason>,
     pending_signature: Option<String>,
     connection: String,
+    history_scope: Option<String>,
     signatures: Signatures,
 }
 impl CloudCode {
@@ -315,7 +367,14 @@ impl CloudCode {
             self.signatures
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .put(format!("{}:{call_id}", self.connection), sig);
+                .put(
+                    (
+                        self.connection.clone(),
+                        self.history_scope.clone(),
+                        call_id.to_owned(),
+                    ),
+                    sig,
+                );
         }
     }
 }
@@ -473,6 +532,7 @@ impl ProviderExecutor for AntigravityProvider {
                     terminal: None,
                     pending_signature: None,
                     connection: c.id.clone(),
+                    history_scope: req.history_scope.clone(),
                     signatures: self.signatures.clone(),
                 };
                 return native::deliver(req, native::sse(r, codec, native::Chunks::new(req))?)

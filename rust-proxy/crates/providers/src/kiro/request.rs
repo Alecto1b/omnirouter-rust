@@ -1,7 +1,7 @@
 use crate::native;
 use omniroute_core::{error::UpstreamError, types::*};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use uuid::Uuid;
 
 const CONVERSATION_NAMESPACE: Uuid = Uuid::from_u128(0x34f7193f_561d_4050_bc84_9547d953d6bf);
@@ -149,18 +149,26 @@ pub(super) fn body(
     let images = model.contains("claude");
     let mut turns: Vec<Value> = vec![];
     let mut sys = Vec::new();
-    let mut prior: HashMap<String, String> = HashMap::new();
+    let mut names = BTreeSet::new();
+    let mut pending = HashSet::new();
     for m in &req.messages {
         if matches!(m.role, Role::System | Role::Developer) {
             sys.push(native::text(&m.content)?);
             continue;
         }
         if m.role == Role::Assistant {
+            if turns
+                .last()
+                .is_some_and(|t| t.get("userInputMessage").is_some())
+            {
+                pending.clear();
+            }
             let mut calls = Vec::new();
             for call in m.tool_calls.iter().flatten() {
                 let args: Value = serde_json::from_str(&call.function.arguments)
                     .map_err(|_| native::invalid("invalid tool arguments"))?;
-                prior.insert(call.id.clone(), call.function.name.clone());
+                pending.insert(call.id.as_str());
+                names.insert(&call.function.name);
                 calls.push(json!({"toolUseId":call.id,"name":call.function.name,"input":args}));
             }
             if turns.is_empty() {
@@ -186,11 +194,7 @@ pub(super) fn body(
         let u = &mut turns.last_mut().expect("pushed")["userInputMessage"];
         if m.role == Role::Tool {
             let result = native::text(&m.content)?;
-            match m
-                .tool_call_id
-                .as_deref()
-                .filter(|id| prior.contains_key(*id))
-            {
+            match m.tool_call_id.as_deref().filter(|id| pending.remove(*id)) {
                 Some(id) => append(
                     &mut u["userInputMessageContext"],
                     "toolResults",
@@ -280,7 +284,6 @@ pub(super) fn body(
         specs.push(json!({"toolSpecification":{"name":f.name,"description":description,"inputSchema":{"json":f.parameters.clone().unwrap_or_else(||json!({"type":"object","properties":{}}))}}}));
     }
     if specs.is_empty() {
-        let names: std::collections::BTreeSet<&String> = prior.values().collect();
         for name in names {
             specs.push(json!({"toolSpecification":{"name":name,"description":format!("Tool: {name}"),"inputSchema":{"json":{"type":"object","properties":{}}}}}));
         }
