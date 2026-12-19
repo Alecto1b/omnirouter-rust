@@ -96,7 +96,15 @@ fn body(
 ) -> Result<Value, UpstreamError> {
     let mut input = Vec::new();
     let mut instructions = Vec::new();
-    for m in &req.messages {
+    let mut history = req
+        .codex_replay
+        .iter()
+        .flat_map(|r| &r.before_message)
+        .peekable();
+    for (index, m) in req.messages.iter().enumerate() {
+        while let Some((_, item)) = history.next_if(|(at, _)| *at == index) {
+            input.push(item.clone());
+        }
         match m.role {
             Role::System | Role::Developer => {
                 instructions.push(native::text(&m.content)?);
@@ -145,6 +153,7 @@ fn body(
             input.push(json!({"type":"function_call","call_id":tool.id,"name":tool.function.name,"arguments":tool.function.arguments}));
         }
     }
+    input.extend(history.map(|(_, item)| item.clone()));
     if input.is_empty() {
         return Err(native::invalid("missing input messages"));
     }
@@ -153,8 +162,9 @@ fn body(
     let effort = suffix
         .map(|s| json!(s))
         .or_else(|| req.reasoning_effort.map(|v| json!(v)));
-    let mut b = json!({"model":base,"input":input,"stream":true,"store":false,
+    let mut b = json!({"model":base,"stream":true,"store":false,
         "instructions":if instructions.is_empty(){"You are a ChatGPT agent.".into()}else{instructions.join("\n\n")}});
+    b["input"] = Value::Array(input);
     if let Some(v) = effort {
         let summary = v != "none";
         b["reasoning"] = json!({"effort":v});
@@ -201,6 +211,24 @@ fn body(
         } else {
             c.clone()
         };
+    }
+    if let Some(replay) = &req.codex_replay
+        && replay
+            .before_message
+            .iter()
+            .any(|(_, item)| item["type"] == "web_search_call")
+    {
+        let mut tools = match b["tools"].take() {
+            Value::Array(tools) => tools,
+            _ => Vec::new(),
+        };
+        if replay.web_tools.is_empty() {
+            tools.push(json!({"type":"web_search"}));
+            b["tool_choice"] = json!("none");
+        } else {
+            tools.extend_from_slice(&replay.web_tools);
+        }
+        b["tools"] = Value::Array(tools);
     }
     Ok(b)
 }

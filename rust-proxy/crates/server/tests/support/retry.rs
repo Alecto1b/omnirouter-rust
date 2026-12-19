@@ -174,6 +174,49 @@ async fn rate_limit_keeps_scope_and_only_uses_an_explicit_independent_fallback()
     }
 }
 #[tokio::test]
+async fn opaque_responses_history_never_crosses_provider_boundaries() {
+    let (f, _, alternate, _) = two_provider_combos(
+        r#"
+        INSERT INTO combos VALUES ('mixed','mixed','{"models":["cx/safe-synced","second"]}',2,'2030','2030');
+        INSERT INTO key_value VALUES('customModels','kiro','[{"id":"safe-synced"}]');
+        INSERT INTO domain_fallback_chains(model,chain) VALUES('cx/safe-synced','[{"provider":"kiro","enabled":true,"priority":1}]')"#,
+    );
+    let codex = Behavior::new(ProviderKind::Codex, Some(429));
+    let app = router(f.state(vec![codex.clone(), alternate.clone()]));
+    let send = |model: &'static str, token: &'static str, payload: &'static str| {
+        call_json(
+            &app,
+            "/v1/responses",
+            "POST",
+            token,
+            json!({"model":model,"input":[
+            {"type":"compaction","encrypted_content":payload},"next"]}),
+        )
+    };
+    let key = "fixture-local-caller";
+    let opaque = "opaque-fixture";
+    assert_eq!(
+        send("cx/safe-synced", "invalid", opaque).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send("cx/safe-synced", key, "ocx1:YR==").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(codex.calls.lock().unwrap().is_empty());
+    let (status, error) = send("cx/safe-synced", key, opaque).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(!error.to_string().contains(opaque));
+    assert_eq!(*codex.calls.lock().unwrap(), ["cx-1"]);
+    for model in ["kr/safe-synced", "second", "mixed"] {
+        let (status, error) = send(model, key, opaque).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{model}");
+        assert!(!error.to_string().contains(opaque));
+    }
+    assert!(alternate.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn codex_429_blocks_only_its_quota_scope_across_restarts() {
     let f = Fixture::node(false);
     f.sql(r#"UPDATE key_value SET value='["safe-synced","other","codex-spark","bengalfox"]' WHERE key='codex:cx-1';

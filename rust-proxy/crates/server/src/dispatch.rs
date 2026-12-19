@@ -47,6 +47,15 @@ struct Route {
     cooldown: Cooldown,
 }
 
+fn check_history(request: &ChatCompletionRequest, kind: ProviderKind) -> Result<(), AppError> {
+    if kind != ProviderKind::Codex && request.requires_codex() {
+        return Err(AppError::InvalidRequest(
+            "opaque compaction requires Codex".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn resolve(
     runtime: &Runtime,
     key: Option<&KeyPolicy>,
@@ -97,6 +106,7 @@ async fn resolve(
     if e.owner != kind.as_str() {
         return Err(AppError::NotReady);
     }
+    check_history(request, kind)?;
     let mut ids = e.connection_ids;
     let locked = runtime
         .dispatch
@@ -444,6 +454,7 @@ pub(super) async fn run(
 ) -> Result<ProviderReply, AppError> {
     if let Some(a) = &runtime.admission {
         let grant = a.authorize(headers, uri, request).await?;
+        check_history(request, grant.connection.provider)?;
         return attempt(runtime, headers, key, request, grant).await;
     }
     if (!request.model.contains('/') || request.model.starts_with("combo/"))
@@ -522,7 +533,7 @@ pub(super) async fn run(
         }
         Err(e) => return Err(e),
     };
-    if !is_limit(&result) {
+    if !is_limit(&result) || request.requires_codex() {
         return result;
     }
     // No retry after a returned Stream. One explicit cross-service fallback at most.

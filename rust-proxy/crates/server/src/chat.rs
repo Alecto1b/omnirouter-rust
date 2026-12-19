@@ -76,6 +76,8 @@ pub(crate) async fn completions(
     for k in [
         "history_scope",
         "historyScope",
+        "codex_replay",
+        "codexReplay",
         "providerSpecificData",
         "connection",
         "base_url",

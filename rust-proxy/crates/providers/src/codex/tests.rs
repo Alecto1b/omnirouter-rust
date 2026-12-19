@@ -63,6 +63,58 @@ fn fixture(count: usize) -> (CodexProvider, std::sync::mpsc::Receiver<(HeaderMap
 }
 
 #[tokio::test]
+async fn codex_replay_preserves_order_and_only_disables_tools_for_an_inserted_declaration() {
+    let (provider, rx) = fixture(3);
+    let c = connection("acct", json!({}));
+    let opaque = json!({"type":"compaction","encrypted_content":"opaque-fixture"});
+    let search = json!({"type":"web_search_call","id":"ws_fixture","action":{"type":"search","query":"test"}});
+    let preview = json!({"type":"web_search_preview_2025_03_11","search_context_size":"low"});
+    for (web, declared) in [(false, false), (true, false), (true, true)] {
+        let mut req: ChatCompletionRequest = serde_json::from_value(json!({"model":"fixture","messages":[
+            {"role":"system","content":"rules"},{"role":"assistant","content":"before"},{"role":"user","content":"after"}],
+            "tools":[{"type":"function","function":{"name":"run"}}],"tool_choice":"required"})).unwrap();
+        let mut replay = CodexReplay::default();
+        replay.before_message.push((2, opaque.clone()));
+        if web {
+            replay.before_message.push((2, search.clone()));
+        }
+        if declared {
+            replay.web_tools.push(preview.clone());
+        }
+        req.codex_replay = Some(replay.into());
+        assert!(
+            !serde_json::to_string(&req)
+                .unwrap()
+                .contains("opaque-fixture")
+        );
+        assert!(!format!("{req:?}").contains("opaque-fixture"));
+        provider.execute(&c, "fixture", &req).await.unwrap();
+        let (_, b) = rx.recv().unwrap();
+        let input = b["input"].as_array().unwrap();
+        assert_eq!(input[0]["content"][0]["text"], "before");
+        assert_eq!(input[1], opaque);
+        assert_eq!(input.last().unwrap()["content"][0]["text"], "after");
+        assert_eq!(b["tools"][0]["name"], "run");
+        assert_eq!(b["tools"].as_array().unwrap().len(), 1 + usize::from(web));
+        assert_eq!(
+            b["tool_choice"],
+            if web && !declared { "none" } else { "required" }
+        );
+        if web {
+            assert_eq!(input[2], search);
+            assert_eq!(
+                b["tools"][1],
+                if declared {
+                    preview.clone()
+                } else {
+                    json!({"type":"web_search"})
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn opencode_seeded_modes_preserve_custom_cache_keys_and_gate_session_fields() {
     let (provider, rx) = fixture(6);
     for (mode, session, cache) in [

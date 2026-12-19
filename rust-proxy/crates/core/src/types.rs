@@ -217,8 +217,22 @@ pub struct StreamOptions {
     pub include_usage: bool,
 }
 
+#[derive(Default)]
+pub struct CodexReplay {
+    pub before_message: Vec<(usize, Value)>,
+    pub web_tools: Vec<Value>,
+}
+
+impl fmt::Debug for CodexReplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CodexReplay(***)")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatCompletionRequest {
+    #[serde(skip)]
+    pub codex_replay: Option<std::sync::Arc<CodexReplay>>,
     /// Trusted server assignment; never deserialize, serialize or trust headers for this field.
     #[serde(skip)]
     pub history_scope: Option<String>,
@@ -248,6 +262,17 @@ pub struct ChatCompletionRequest {
     pub include_thoughts: Option<bool>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl ChatCompletionRequest {
+    pub fn requires_codex(&self) -> bool {
+        self.codex_replay.as_ref().is_some_and(|replay| {
+            replay
+                .before_message
+                .iter()
+                .any(|(_, item)| item["type"] != "web_search_call")
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

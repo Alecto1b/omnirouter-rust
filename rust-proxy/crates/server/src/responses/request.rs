@@ -1,7 +1,7 @@
 use crate::error::AppError;
 use axum::http::{HeaderMap, header};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use omniroute_core::types::ChatCompletionRequest;
+use omniroute_core::types::{ChatCompletionRequest, CodexReplay};
 use serde_json::{Value, json};
 
 fn invalid() -> AppError {
@@ -34,17 +34,7 @@ pub(crate) fn request(body: Value, headers: &HeaderMap) -> Result<ChatCompletion
         messages.push(json!({"role":"system","content":instructions}));
     }
     add_tools(&body["tools"], &mut tools)?;
-    match body.get("input").ok_or_else(invalid)? {
-        Value::Array(items) if items.is_empty() => {
-            messages.push(json!({"role":"user","content":"..."}))
-        }
-        Value::Array(items) => {
-            for item in items {
-                add_item(item, &mut messages, &mut tools)?;
-            }
-        }
-        item => add_item(item, &mut messages, &mut tools)?,
-    }
+    let replay = add_input(&body, &mut messages, &mut tools)?;
     let mut chat = json!({"model":body["model"],"stream":stream,"reasoning_effort":body["reasoning"]["effort"],"max_completion_tokens":body["max_output_tokens"]});
     chat["messages"] = Value::Array(messages);
     if stream {
@@ -90,7 +80,67 @@ pub(crate) fn request(body: Value, headers: &HeaderMap) -> Result<ChatCompletion
         Some("text") | None => (),
         _ => return Err(invalid()),
     }
-    serde_json::from_value(chat).map_err(|_| invalid())
+    let mut request: ChatCompletionRequest = serde_json::from_value(chat).map_err(|_| invalid())?;
+    if !replay.before_message.is_empty() {
+        request.codex_replay = Some(replay.into());
+    }
+    Ok(request)
+}
+
+fn web_tool(tool: &Value) -> bool {
+    matches!(
+        tool["type"].as_str(),
+        Some("web_search" | "web_search_preview" | "web_search_preview_2025_03_11")
+    )
+}
+
+fn add_input(
+    body: &Value,
+    messages: &mut Vec<Value>,
+    tools: &mut Vec<Value>,
+) -> Result<CodexReplay, AppError> {
+    let input = body.get("input").ok_or_else(invalid)?;
+    let items = input
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(input), Vec::as_slice);
+    if items.is_empty() {
+        messages.push(json!({"role":"user","content":"..."}));
+    }
+    let replay_search = input.is_array()
+        && body.get("tools").is_none_or(Value::is_array)
+        && body["client_metadata"]["x-codex-turn-metadata"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .is_some_and(|meta| meta["request_kind"] == "compaction")
+        && items.iter().any(|item| item["type"] == "web_search_call");
+    let mut replay = CodexReplay::default();
+    if replay_search {
+        replay.web_tools = body["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|tool| web_tool(tool))
+            .cloned()
+            .collect();
+    }
+    for item in items {
+        let opaque = matches!(
+            item["type"].as_str(),
+            Some("compaction" | "compaction_summary" | "context_compaction")
+        ) && item["encrypted_content"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && !s.starts_with("ocx1:"));
+        if opaque || (replay_search && item["type"] == "web_search_call") {
+            replay.before_message.push((messages.len(), item.clone()));
+            continue;
+        }
+        let boundary = replay
+            .before_message
+            .last()
+            .is_some_and(|(index, _)| *index == messages.len());
+        add_item(item, messages, tools, boundary)?;
+    }
+    Ok(replay)
 }
 
 fn add_tools(value: &Value, tools: &mut Vec<Value>) -> Result<(), AppError> {
@@ -103,10 +153,8 @@ fn add_tools(value: &Value, tools: &mut Vec<Value>) -> Result<(), AppError> {
                 let function = tool.get("function").unwrap_or(tool);
                 tools.push(json!({"type":"function","function":function}));
             }
-            Some(
-                "tool_search" | "web_search" | "web_search_preview" | "image_generation"
-                | "x_search",
-            ) => (),
+            Some("tool_search" | "image_generation" | "x_search") => (),
+            _ if web_tool(tool) => (),
             _ => return Err(invalid()),
         }
     }
@@ -203,6 +251,7 @@ fn add_item(
     item: &Value,
     messages: &mut Vec<Value>,
     tools: &mut Vec<Value>,
+    replay_boundary: bool,
 ) -> Result<(), AppError> {
     if let Some(text) = item.as_str() {
         messages.push(json!({"role":"user","content":if text.is_empty(){"..."}else{text}}));
@@ -259,7 +308,7 @@ fn add_item(
                 Value::Null | Value::String(_) => "{}".into(),
                 other => other.to_string(),
             };
-            if !messages.last().is_some_and(|m| m["role"] == "assistant") {
+            if replay_boundary || !messages.last().is_some_and(|m| m["role"] == "assistant") {
                 messages.push(json!({"role":"assistant"}));
             }
             let msg = messages.last_mut().ok_or_else(invalid)?;
