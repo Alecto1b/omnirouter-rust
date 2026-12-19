@@ -221,10 +221,30 @@ async fn codex_cache_prefers_explicit_key_then_session_then_conversation() {
             .execute(&conn(provider.kind()), "fixture", &request)
             .await
             .unwrap();
-        let body = take(&seen).json();
+        let wire = take(&seen);
+        assert_eq!(wire.headers["session_id"], "fixture-tenant");
+        let body = wire.json();
         assert_eq!(body["prompt_cache_key"], expected);
         assert!(body.get("session_id").is_none() && body.get("conversation_id").is_none());
     }
+}
+
+#[tokio::test]
+async fn codex_workspace_binding_does_not_become_an_invalid_cache_identity() {
+    let (url, seen) = listener(vec![Reply::sse(&responses())]);
+    let provider = CodexProvider::fixture(client(), &url);
+    let mut connection = conn(provider.kind());
+    connection
+        .provider_specific_data
+        .insert("workspaceId".into(), json!("fixture workspace"));
+    provider
+        .execute(&connection, "fixture", &prompt())
+        .await
+        .unwrap();
+    let wire = take(&seen);
+    assert_eq!(wire.headers["chatgpt-account-id"], "fixture workspace");
+    assert!(!wire.headers.contains_key("session_id"));
+    assert!(wire.json().get("prompt_cache_key").is_none());
 }
 
 #[tokio::test]

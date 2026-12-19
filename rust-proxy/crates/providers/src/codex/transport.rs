@@ -46,6 +46,15 @@ impl CodexProvider {
     }
 }
 
+fn session_id(raw: &str) -> Option<&str> {
+    let id = raw.trim();
+    ((1..=200).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-')))
+    .then_some(id)
+}
+
 fn account_id(c: &ProviderConnection) -> Option<&str> {
     native::property(c, "workspaceId")
         .or_else(|| native::property(c, "accountId"))
@@ -171,11 +180,7 @@ fn body(
         session.and_then(Value::as_str),
         cache_key,
     ];
-    if let Some(k) = keys.into_iter().flatten().map(str::trim).find(|k| {
-        (1..=200).contains(&k.len())
-            && k.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-    }) {
+    if let Some(k) = keys.into_iter().flatten().find_map(session_id) {
         b["prompt_cache_key"] = json!(k);
     }
     if let Some(tools) = &req.tools {
@@ -459,9 +464,10 @@ impl ProviderExecutor for CodexProvider {
             .header("originator", ORIGINATOR)
             .json(&body(model, request, account)?);
         if let Some(id) = account {
-            req = req
-                .header("chatgpt-account-id", id)
-                .header("session_id", id);
+            req = req.header("chatgpt-account-id", id);
+        }
+        if let Some(id) = account.and_then(session_id) {
+            req = req.header("session_id", id);
         }
         let stream = native::sse(
             native::response(req, self.kind()).await?,
