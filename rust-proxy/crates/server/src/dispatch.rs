@@ -156,12 +156,13 @@ fn classify(route: &Route, result: &Result<ProviderResponse, AppError>) -> Next 
         match (route.kind, *status, *class) {
             (ProviderKind::Codex, 429, _)
             | (ProviderKind::Antigravity, 429, UpstreamClass::Quota) => {
-                let fallback = if route.kind == ProviderKind::Codex {
-                    route.cooldown.base
-                } else {
-                    Duration::from_secs(86400)
-                };
-                let delay = retry_after.filter(|d| !d.is_zero()).unwrap_or(fallback);
+                let delay = retry_after.filter(|d| !d.is_zero()).unwrap_or_else(|| {
+                    if route.kind == ProviderKind::Codex {
+                        route.cooldown.base
+                    } else {
+                        route.cooldown.daily_reset()
+                    }
+                });
                 return match QuotaScope::for_model(route.kind, &route.upstream_model) {
                     Some(scope) => Next::Scope(scope, delay),
                     None => Next::Model(*status, Some(delay)),

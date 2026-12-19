@@ -214,6 +214,7 @@ async fn codex_429_blocks_only_its_quota_scope_across_restarts() {
 
 struct CloudLimit {
     quota: bool,
+    hint: Option<Duration>,
     calls: AtomicUsize,
 }
 
@@ -237,7 +238,7 @@ impl ProviderExecutor for CloudLimit {
                 class, retry_after, ..
             } = &mut error
             {
-                *retry_after = Some(Duration::from_secs(120));
+                *retry_after = self.hint;
                 if self.quota {
                     *class = omniroute_core::error::UpstreamClass::Quota;
                 }
@@ -254,7 +255,8 @@ impl ProviderExecutor for CloudLimit {
 #[tokio::test]
 async fn cloud_code_throttles_a_model_and_persists_only_exhausted_families() {
     let path = "/v1/chat/completions";
-    for quota in [false, true] {
+    let reset = Some(Duration::from_secs(7200));
+    for (quota, hint) in [(false, reset), (true, reset), (true, None)] {
         let call = |app, model: &'static str| {
             call_json(app, path, "POST", "fixture-local-caller", body(model))
         };
@@ -264,6 +266,7 @@ async fn cloud_code_throttles_a_model_and_persists_only_exhausted_families() {
             INSERT INTO key_value VALUES('customModels','antigravity','[{"id":"gemini-one"},{"id":"gemini-two"},{"id":"claude-other"}]')"#);
         let exec = Arc::new(CloudLimit {
             quota,
+            hint,
             calls: AtomicUsize::new(0),
         });
         let app = router(f.state(vec![exec.clone()]));
@@ -278,6 +281,24 @@ async fn cloud_code_throttles_a_model_and_persists_only_exhausted_families() {
             call(&app, "antigravity/claude-other").await.0,
             StatusCode::OK
         );
+        if quota {
+            let remaining: i64 = rusqlite::Connection::open(&f.path)
+                .unwrap()
+                .query_row(
+                    "SELECT unixepoch(json_extract(provider_specific_data, '$.antigravityFamilyRateLimitedUntil.gemini')) - unixepoch() FROM provider_connections WHERE id='cloud'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if hint.is_some() {
+                assert!((7190..=7200).contains(&remaining));
+            } else {
+                assert!(
+                    (0..=1800).contains(&remaining),
+                    "uncapped reset: {remaining}"
+                );
+            }
+        }
         let sibling = if quota {
             StatusCode::TOO_MANY_REQUESTS
         } else {

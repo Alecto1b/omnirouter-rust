@@ -39,6 +39,16 @@ impl Cooldown {
             steps: number(options, "maxBackoffSteps", if oauth { 8 } else { 5 }).min(20) as u32,
         }
     }
+    pub fn daily_reset(self) -> Duration {
+        let now = chrono::Local::now();
+        now.date_naive()
+            .succ_opt()
+            .and_then(|day| day.and_hms_opt(0, 0, 0))
+            .and_then(|midnight| midnight.and_local_timezone(chrono::Local).earliest())
+            .and_then(|reset| (reset - now).to_std().ok())
+            .map_or(self.max, |delay| delay.min(self.max))
+    }
+
     pub fn scaled(self, level: u32) -> Duration {
         self.base
             .saturating_mul(1 << level.min(self.steps))
