@@ -48,11 +48,10 @@ impl Db {
     ) -> Result<Option<(u16, DateTime<Utc>)>, DbError> {
         self.read(move |c| {
             let raw: Option<String> = c
-                .query_row(
+                .prepare_cached(
                     "SELECT value FROM key_value WHERE namespace='rustProviderCooldown' AND key=?1",
-                    [kind.as_str()],
-                    |r| r.get(0),
-                )
+                )?
+                .query_row([kind.as_str()], |r| r.get(0))
                 .optional()?;
             let Some(raw) = raw else { return Ok(None) };
             let v: Value = serde_json::from_str(&raw)

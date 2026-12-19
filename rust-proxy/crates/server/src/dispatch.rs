@@ -35,7 +35,6 @@ impl Dispatch {
 struct Route {
     kind: ProviderKind,
     upstream_model: String,
-    /// Best-priority group first (rotated), then the remaining accounts by priority.
     connection_ids: Vec<String>,
 }
 
@@ -74,7 +73,7 @@ async fn resolve(
             return Err(AppError::Forbidden);
         }
     }
-    let mut matches = catalog::entries(runtime, key, false, true)
+    let mut matches = catalog::entries(runtime, key, false, Some(&request.model))
         .await?
         .into_iter()
         .filter(|e| {
@@ -101,9 +100,11 @@ async fn resolve(
     let mut ids = e.connection_ids;
     ids.sort_by_key(|(_, p)| *p);
     let best = ids.first().ok_or(AppError::NoAvailableAccount(kind))?.1;
-    let group = ids.iter().take_while(|(_, p)| *p == best).count();
-    let offset = (runtime.dispatch.rotation.fetch_add(1, Ordering::Relaxed) as usize) % group;
-    ids[..group].rotate_left(offset);
+    if !e.fill_first {
+        let group = ids.iter().take_while(|(_, p)| *p == best).count();
+        let offset = (runtime.dispatch.rotation.fetch_add(1, Ordering::Relaxed) as usize) % group;
+        ids[..group].rotate_left(offset);
+    }
     Ok(Route {
         kind,
         upstream_model: e.raw,
@@ -167,6 +168,7 @@ fn is_limit(result: &Result<ProviderResponse, AppError>) -> bool {
 async fn across_accounts(
     runtime: &Runtime,
     headers: &HeaderMap,
+    uri: &Uri,
     key: Option<&KeyPolicy>,
     request: &ChatCompletionRequest,
     route: Route,
@@ -184,6 +186,16 @@ async fn across_accounts(
         };
         let started = std::time::Instant::now();
         let result = attempt(runtime, headers, key, request, grant).await;
+        let history = usage::Attempt {
+            db: runtime.app.db.clone(),
+            provider: route.kind,
+            model: route.upstream_model.clone(),
+            connection_id: id.clone(),
+            api_key_id: key.map(|k| k.id.clone()),
+            endpoint: uri.path().to_owned(),
+            started,
+        };
+        let result = history.record(result).await;
         if let Err(AppError::Upstream(e)) = &result {
             tracing::warn!(provider = route.kind.as_str(), status = e.client_status().as_u16(), class = ?e.class(), elapsed_ms = started.elapsed().as_millis(), "upstream attempt failed");
         }
@@ -235,7 +247,7 @@ pub(super) async fn run(
             (
                 k,
                 raw,
-                across_accounts(runtime, headers, key, request, route).await,
+                across_accounts(runtime, headers, uri, key, request, route).await,
             )
         }
         Err(
@@ -281,7 +293,7 @@ pub(super) async fn run(
             ) => continue,
             _ => return result,
         };
-        return across_accounts(runtime, headers, fresh.as_ref(), &alternate, route).await;
+        return across_accounts(runtime, headers, uri, fresh.as_ref(), &alternate, route).await;
     }
     result
 }
@@ -366,7 +378,7 @@ async fn attempt(
     if fresh_key.as_ref().map(|p| &p.id) != key.map(|p| &p.id) {
         return Err(AppError::Unauthorized);
     }
-    let eligible = catalog::entries(runtime, fresh_key.as_ref(), true, true)
+    let eligible = catalog::entries(runtime, fresh_key.as_ref(), true, Some(&upstream))
         .await?
         .into_iter()
         .any(|e| {

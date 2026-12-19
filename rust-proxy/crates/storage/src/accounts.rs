@@ -54,9 +54,10 @@ impl Db {
     ) -> Result<Vec<ProviderConnection>, DbError> {
         let cipher = self.cipher.clone();
         self.read(move |c|{
-            let mut q=c.prepare("SELECT id,auth_type,priority,access_token,refresh_token,expires_at,
+            let mut q=c.prepare_cached("SELECT id,auth_type,priority,access_token,refresh_token,expires_at,
                 project_id,provider_specific_data,rate_limited_until,backoff_level,last_used_at,api_key
                 FROM provider_connections WHERE provider=?1 AND is_active=1 AND (?2 IS NULL OR id=?2)
+                AND lower(trim(COALESCE(test_status,''))) NOT IN ('banned','expired','credits_exhausted')
                 AND (provider<>'groq' OR (auth_type='apikey' AND api_key IS NOT NULL AND length(api_key)>0))
                 AND (rate_limited_until IS NULL OR julianday(rate_limited_until)<=julianday('now'))
                 ORDER BY COALESCE(priority,0) ASC, last_used_at ASC, id ASC")?;
@@ -151,8 +152,49 @@ impl Db {
         })
         .await
     }
-    pub async fn record_usage(&self, e: UsageEntry) -> Result<(), DbError> {
-        self.read(move |c|{c.execute("INSERT INTO usage_history(provider,model,connection_id,api_key_id,api_key_name,tokens_input,tokens_output,tokens_cache_read,tokens_reasoning,status,success,latency_ms,ttft_ms,error_code,timestamp)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![e.provider.as_str(),e.model,e.connection_id,e.api_key_id,e.api_key_name,i64::try_from(e.tokens_input).map_err(|_|invalid("usage_history","counter overflow"))?,i64::try_from(e.tokens_output).map_err(|_|invalid("usage_history","counter overflow"))?,i64::try_from(e.tokens_cache_read).map_err(|_|invalid("usage_history","counter overflow"))?,i64::try_from(e.tokens_reasoning).map_err(|_|invalid("usage_history","counter overflow"))?,e.status.to_string(),e.success,i64::try_from(e.latency_ms).map_err(|_|invalid("usage_history","counter overflow"))?,i64::try_from(e.ttft_ms).map_err(|_|invalid("usage_history","counter overflow"))?,e.error_code,e.timestamp.to_rfc3339_opts(SecondsFormat::Millis,true)])?;Ok(())}).await
+    pub async fn record_usage(&self, entry: UsageEntry) -> Result<(), DbError> {
+        self.read(move |conn| {
+            let has_endpoint = conn
+                .prepare_cached("SELECT * FROM usage_history LIMIT 0")?
+                .column_index("endpoint")
+                .is_ok();
+            let columns = "provider,model,connection_id,api_key_id,api_key_name,tokens_input,
+                tokens_output,tokens_cache_read,tokens_reasoning,status,success,latency_ms,
+                ttft_ms,error_code,timestamp";
+            let (endpoint, param) = if has_endpoint {
+                (",endpoint", ",?16")
+            } else {
+                ("", "")
+            };
+            let sql = format!(
+                "INSERT INTO usage_history ({columns}{endpoint})
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15{param})"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let counter =
+                |n: u64| i64::try_from(n).map_err(|_| invalid("usage_history", "counter overflow"));
+            let values = params![
+                entry.provider.as_str(),
+                entry.model,
+                entry.connection_id,
+                entry.api_key_id,
+                entry.api_key_name,
+                counter(entry.tokens_input)?,
+                counter(entry.tokens_output)?,
+                counter(entry.tokens_cache_read)?,
+                counter(entry.tokens_reasoning)?,
+                entry.status.to_string(),
+                entry.success,
+                counter(entry.latency_ms)?,
+                counter(entry.ttft_ms)?,
+                entry.error_code,
+                entry.timestamp.to_rfc3339_opts(SecondsFormat::Millis, true),
+                entry.endpoint,
+            ];
+            let count = stmt.parameter_count();
+            stmt.execute(&values[..count])?;
+            Ok(())
+        })
+        .await
     }
 }

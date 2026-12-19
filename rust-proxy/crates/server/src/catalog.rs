@@ -27,6 +27,7 @@ pub(crate) struct Entry {
     pub raw: String,
     pub owner: String,
     pub connection_ids: Vec<(String, i64)>,
+    pub fill_first: bool,
     pub kind: Option<ProviderKind>,
     pub metadata: Value,
 }
@@ -62,8 +63,16 @@ pub(crate) async fn entries(
     runtime: &Runtime,
     key: Option<&KeyPolicy>,
     configured: bool,
-    for_routing: bool,
+    requested: Option<&str>,
 ) -> Result<Vec<Entry>, AppError> {
+    let candidate = |raw: &str| {
+        requested.is_none_or(|model| {
+            model == raw
+                || model
+                    .strip_suffix(raw)
+                    .is_some_and(|prefix| prefix.ends_with('/'))
+        })
+    };
     let db = &runtime.app.db;
     let settings = db.catalog_settings().await?;
     let blocked = rules(settings.get("blockedProviders"))?;
@@ -79,6 +88,7 @@ pub(crate) async fn entries(
         .flat_map(|(provider, items)| {
             items
                 .iter()
+                .filter(|row| row["id"].as_str().is_some_and(candidate))
                 .map(move |row| (provider.clone(), None, row.clone(), false))
         })
         .collect();
@@ -111,10 +121,15 @@ pub(crate) async fn entries(
                     continue;
                 };
                 if let Some(c) = &connection {
-                    inventories
+                    let inventory = inventories
                         .entry((owner.to_string(), c.clone()))
-                        .or_default()
-                        .insert(id.to_string());
+                        .or_default();
+                    if candidate(id) {
+                        inventory.insert(id.to_string());
+                    }
+                }
+                if !candidate(id) {
+                    continue;
                 }
                 if v.get("isHidden") == Some(&Value::Bool(true))
                     || v.pointer("/hiddenModalities/chat") == Some(&Value::Bool(true))
@@ -202,9 +217,23 @@ pub(crate) async fn entries(
         if key.is_some_and(|k| !matches_key(k, &id, &canonical, raw)) {
             continue;
         }
-        let mut usable: Vec<_> = group
+        let fill_first = settings
+            .get("providerStrategies")
+            .and_then(|strategies| strategies.get(&provider))
+            .and_then(|strategy| strategy.get("fallbackStrategy"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| settings.get("fallbackStrategy").and_then(Value::as_str))
+            .is_none_or(|s| s.is_empty() || s == "fill-first");
+        let oauth_pool = group.iter().all(|a| a.oauth);
+        let previous = result.get(&id);
+        let usable: Vec<_> = group
             .iter()
             .filter(|a| {
+                if previous.is_some_and(|old| old.connection_ids.iter().any(|(id, _)| id == &a.id))
+                {
+                    return true;
+                }
                 a.ready
                     && scope.as_ref().is_none_or(|sc| sc == &a.id)
                     && !connection_excludes(&a.exclusions, raw)
@@ -212,28 +241,23 @@ pub(crate) async fn entries(
                         .get(&(provider.clone(), a.id.clone()))
                         .is_none_or(|set| set.contains(raw))
             })
-            .map(|a| (a.id.clone(), a.priority))
+            .map(|a| {
+                let priority = if oauth_pool && a.priority == 0 {
+                    999
+                } else {
+                    a.priority
+                };
+                (a.id.clone(), priority)
+            })
             .collect();
-        if !for_routing && (configured || custom || scope.is_some()) && usable.is_empty() {
+        if requested.is_none() && (configured || custom || scope.is_some()) && usable.is_empty() {
             continue;
         }
-        let mut meta = json!({"id":id,"object":"model","created":chrono::Utc::now().timestamp(),"owned_by":public_owner,"permission":[],"root":raw,"parent":null});
-        if custom {
-            meta["custom"] = true.into();
-        }
-        for (dst, src) in [
-            ("context_length", ["inputTokenLimit", "contextLength"]),
-            ("max_output_tokens", ["outputTokenLimit", "maxOutputTokens"]),
-        ] {
-            if let Some(n) = src.into_iter().find_map(|k| v[k].as_u64()) {
-                meta[dst] = n.into();
-            }
-        }
-        if let Some(old) = result.get(&id) {
-            usable.extend(old.connection_ids.iter().cloned());
-            usable.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
-            usable.dedup();
-        }
+        let meta = if requested.is_some() {
+            Value::Null
+        } else {
+            metadata(&id, public_owner, raw, &v, custom)
+        };
         result.insert(
             id.clone(),
             Entry {
@@ -243,11 +267,27 @@ pub(crate) async fn entries(
                 owner: public_owner.into(),
                 kind: first.kind,
                 connection_ids: usable,
+                fill_first,
                 metadata: meta,
             },
         );
     }
     Ok(result.into_values().collect())
+}
+fn metadata(id: &str, owner: &str, raw: &str, source: &Value, custom: bool) -> Value {
+    let mut meta = json!({"id":id,"object":"model","created":chrono::Utc::now().timestamp(),"owned_by":owner,"permission":[],"root":raw,"parent":null});
+    if custom {
+        meta["custom"] = true.into();
+    }
+    for (dst, src) in [
+        ("context_length", ["inputTokenLimit", "contextLength"]),
+        ("max_output_tokens", ["outputTokenLimit", "maxOutputTokens"]),
+    ] {
+        if let Some(n) = src.into_iter().find_map(|k| source[k].as_u64()) {
+            meta[dst] = n.into();
+        }
+    }
+    meta
 }
 pub(crate) async fn get(
     State(state): State<Runtime>,
@@ -272,7 +312,7 @@ pub(crate) async fn get(
             &state,
             k.as_ref(),
             params.get("configuredOnly").is_some_and(|v| v == "true"),
-            false,
+            None,
         )
         .await?
         {

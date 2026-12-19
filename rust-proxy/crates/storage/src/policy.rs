@@ -24,6 +24,7 @@ pub struct RouteAccount {
     pub prefix: Option<String>,
     pub kind: Option<ProviderKind>,
     pub priority: i64,
+    pub oauth: bool,
     pub exclusions: Vec<String>,
     pub ready: bool,
 }
@@ -36,11 +37,10 @@ fn string_list(raw: Option<String>, table: &'static str) -> Result<Vec<String>, 
 impl Db {
     pub async fn feature_flag(&self, key: &'static str) -> Result<Option<String>, DbError> {
         self.read(move |c| {
-            Ok(c.query_row(
+            Ok(c.prepare_cached(
                 "SELECT value FROM key_value WHERE namespace='feature_flags' AND key=?1",
-                [key],
-                |r| r.get(0),
-            )
+            )?
+            .query_row([key], |r| r.get(0))
             .optional()?)
         })
         .await
@@ -48,10 +48,10 @@ impl Db {
     /// Proxy/redaction/injection settings belong to the Node enforcement pipeline
     /// until this binary can apply them. Inspect predicates only, not secret values.
     pub async fn needs_node_policy(&self) -> Result<bool, DbError> {
-        self.read(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM key_value WHERE
+        self.read(|c| Ok(c.prepare_cached("SELECT EXISTS(SELECT 1 FROM key_value WHERE
              (namespace='feature_flags' AND ((key IN ('PII_REDACTION_ENABLED','PII_RESPONSE_SANITIZATION') AND lower(value) NOT IN ('false','0','off','no','')) OR
              (key='INJECTION_GUARD_MODE' AND lower(value) NOT IN ('off','')))) OR
-             (namespace IN ('proxyConfig','guardrails','guardrailPolicies') AND value NOT IN ('null','false','[]','{}','')))",[],|r|r.get(0))?)).await
+             (namespace IN ('proxyConfig','guardrails','guardrailPolicies') AND value NOT IN ('null','false','[]','{}','')))")?.query_row([],|r|r.get(0))?)).await
     }
     pub async fn known_key(&self, raw: &Secret) -> Result<bool, DbError> {
         let hash = hex::encode(Sha256::digest(raw.expose().as_bytes()));
@@ -69,7 +69,7 @@ impl Db {
     pub async fn policy(&self, id: &str) -> Result<KeyPolicy, DbError> {
         let id = id.to_owned();
         self.read(move|c|{
-            let mut q=c.prepare("SELECT scopes,allowed_models,blocked_models,allowed_endpoints,allowed_connections,model_access_mode,catalog_scope,
+            let mut q=c.prepare_cached("SELECT scopes,allowed_models,blocked_models,allowed_endpoints,allowed_connections,model_access_mode,catalog_scope,
                     ((access_schedule IS NOT NULL AND access_schedule NOT IN ('','null','{}')) OR
                     COALESCE(rate_limits,'[]') NOT IN ('','[]','null') OR COALESCE(ip_allowlist,'[]') NOT IN ('','[]','null') OR
                     COALESCE(allowed_quotas,'[]') NOT IN ('','[]','null') OR
@@ -92,15 +92,14 @@ impl Db {
     pub async fn metered_policy(&self, id: &str) -> Result<bool, DbError> {
         let id = id.to_owned();
         self.read(move |c| {
-            Ok(c.query_row(
+            Ok(c.prepare_cached(
                 "SELECT
             EXISTS(SELECT 1 FROM domain_budgets WHERE api_key_id=?1) OR
             EXISTS(SELECT 1 FROM api_key_token_limits WHERE api_key_id=?1 AND enabled=1) OR
             EXISTS(SELECT 1 FROM api_key_quota_limits WHERE api_key_id=?1) OR
             EXISTS(SELECT 1 FROM quota_allocations WHERE api_key_id=?1)",
-                [id],
-                |r| r.get(0),
-            )?)
+            )?
+            .query_row([id], |r| r.get(0))?)
         })
         .await
     }
@@ -113,31 +112,33 @@ impl Db {
     /// Public settings only. Never select an entire settings namespace: it can contain secrets.
     pub async fn catalog_settings(&self) -> Result<BTreeMap<String, Value>, DbError> {
         self.read(|c|{
-            let mut s=c.prepare("SELECT key,value FROM key_value WHERE namespace='settings' AND key IN ('blockedProviders','hidePaidModels','modelVisibilityAllowlist','modelVisibilityDenylist','modelsCatalogPrefixMode')")?;
+            let mut s=c.prepare_cached("SELECT key,value FROM key_value WHERE namespace='settings' AND key IN ('blockedProviders','hidePaidModels','modelVisibilityAllowlist','modelVisibilityDenylist','modelsCatalogPrefixMode','fallbackStrategy','providerStrategies')")?;
             let mut out=BTreeMap::new();let mut rows=s.query([])?;
             while let Some(r)=rows.next()?{let v:String=r.get(1)?;out.insert(r.get(0)?,serde_json::from_str(&v).map_err(|_|invalid("settings","invalid catalog setting"))?);}Ok(out)
         }).await
     }
     pub async fn route_accounts(&self) -> Result<Vec<RouteAccount>, DbError> {
         self.read(|c|{
-            let mut q=c.prepare("SELECT p.id,p.provider,n.prefix,n.type,COALESCE(p.priority,0),
+            let mut q=c.prepare_cached("SELECT p.id,p.provider,n.prefix,n.type,COALESCE(p.priority,0),
                 COALESCE(json_extract(p.provider_specific_data,'$.excludedModels'),json_extract(p.provider_specific_data,'$.excluded_models')),
                 (p.rate_limited_until IS NULL OR COALESCE(julianday(p.rate_limited_until)<=julianday('now'),0))
+                AND lower(trim(COALESCE(p.test_status,''))) NOT IN ('banned','expired','credits_exhausted')
                 AND COALESCE(p.max_concurrent,0)=0 AND COALESCE(p.per_key_proxy_enabled,0)=0
                 AND COALESCE(p.rate_limit_protection,0)=0 AND COALESCE(p.quota_window_thresholds_json,'{}') IN ('{}','null','')
                 AND COALESCE(p.rate_limit_overrides_json,'{}') IN ('{}','null','')
                 AND NOT EXISTS(SELECT 1 FROM api_keys k, json_each(k.allowed_connections) lease WHERE k.is_active=1 AND k.revoked_at IS NULL AND lease.value=p.id AND EXISTS(SELECT 1 FROM json_each(k.scopes) WHERE value='lease:exclusive'))
                 AND NOT EXISTS(SELECT 1 FROM quota_pool_connections WHERE connection_id=p.id)
-                AND NOT EXISTS(SELECT 1 FROM provider_quota_state WHERE connection_id=p.id AND token_limit>0)
+                AND NOT EXISTS(SELECT 1 FROM provider_quota_state WHERE connection_id=p.id AND token_limit>0),
+                COALESCE(p.auth_type='oauth',0)
                 FROM provider_connections p LEFT JOIN provider_nodes n ON n.id=p.provider WHERE p.is_active=1 AND
-                (p.provider<>'groq' OR (p.auth_type='apikey' AND p.api_key IS NOT NULL AND length(p.api_key)>0)) ORDER BY p.priority,p.last_used_at,p.id")?;
+                (p.provider<>'groq' OR (p.auth_type='apikey' AND p.api_key IS NOT NULL AND length(p.api_key)>0)) ORDER BY p.priority,p.updated_at DESC,p.id")?;
             let mut rows=q.query([])?;let mut out=Vec::new();
             while let Some(r)=rows.next()?{
                 let provider:String=r.get(1)?;let parent:Option<String>=r.get(3)?;let kind=provider.parse().ok().or_else(||parent.as_deref().and_then(|x|x.parse().ok()));
                 let raw:Option<String>=r.get(5)?;
                 let exclusions=match raw.as_deref(){None=>vec![],Some(s) if s.starts_with('[')=>string_list(raw,"provider_connections")?,
                     Some(s)=>s.split(',').map(|x|x.trim().to_owned()).filter(|x|!x.is_empty()).collect()};
-                out.push(RouteAccount{id:r.get(0)?,provider,prefix:r.get(2)?,kind,priority:r.get(4)?,exclusions,ready:r.get(6)?});
+                out.push(RouteAccount{id:r.get(0)?,provider,prefix:r.get(2)?,kind,priority:r.get(4)?,exclusions,ready:r.get(6)?,oauth:r.get(7)?});
             }Ok(out)
         }).await
     }

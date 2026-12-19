@@ -10,13 +10,17 @@ use axum::{
     },
 };
 use futures_util::StreamExt;
-use omniroute_core::types::{ChatCompletionRequest, ProviderConnection, ProviderResponse};
+use omniroute_core::types::{
+    ChatCompletionRequest, ProviderConnection, ProviderResponse, StreamOptions,
+};
 use serde_json::json;
 use std::convert::Infallible;
 use std::time::Duration;
 use tokio::time::timeout;
 #[path = "dispatch.rs"]
 mod dispatch;
+#[path = "usage.rs"]
+mod usage;
 pub(crate) use dispatch::Dispatch;
 
 /// Only trusted server-side policy can grant an already-selected connection.
@@ -79,6 +83,17 @@ pub(crate) async fn completions(
         ));
     }
     let stream = request.stream;
+    let hide_usage = stream
+        && runtime.admission.is_none()
+        && request
+            .stream_options
+            .as_ref()
+            .is_some_and(|options| !options.include_usage);
+    if hide_usage {
+        request.stream_options = Some(StreamOptions {
+            include_usage: true,
+        });
+    }
     let dispatch =
         async move { dispatch::run(&runtime, &headers, &uri, key.as_ref(), &request).await };
     if !stream {
@@ -87,7 +102,7 @@ pub(crate) async fn completions(
         };
         return Ok(Json(response).into_response());
     }
-    stream_response(dispatch).await
+    stream_response(dispatch, hide_usage).await
 }
 
 fn mode_mismatch() -> AppError {
@@ -96,6 +111,7 @@ fn mode_mismatch() -> AppError {
 
 async fn stream_response(
     dispatch: impl Future<Output = Result<ProviderResponse, AppError>> + Send + 'static,
+    hide_usage: bool,
 ) -> Result<Response, AppError> {
     let mut pending = Box::pin(async move {
         match dispatch.await? {
@@ -131,7 +147,15 @@ async fn stream_response(
             if let Err(e) = &next {
                 tracing::warn!(class = ?e.class(), status = e.client_status().as_u16(), "upstream stream interrupted");
             }
-            let Some(event) = next.ok().and_then(|chunk| Event::default().json_data(&chunk).ok()) else {
+            if hide_usage && next.as_ref().is_ok_and(|chunk| chunk.usage.is_some() && chunk.choices.is_empty()) {
+                continue;
+            }
+            let Some(event) = next.ok().and_then(|mut chunk| {
+                if hide_usage {
+                    chunk.usage = None;
+                }
+                Event::default().json_data(&chunk).ok()
+            }) else {
                 let error = json!({"error":{"message":"Upstream stream interrupted","type":"upstream_error"}});
                 yield Ok(Event::default().data(error.to_string()));
                 return;

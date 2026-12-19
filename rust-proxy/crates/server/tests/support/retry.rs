@@ -199,6 +199,43 @@ impl ProviderExecutor for FirstAccountLimited {
     }
 }
 #[tokio::test]
+async fn fill_first_preserves_account_order_and_rechecks_eligibility() {
+    let f = Fixture::node(false);
+    f.sql(r#"INSERT INTO provider_connections(id,provider,auth_type,access_token,priority,updated_at,created_at)
+             VALUES('cx-2','codex','oauth','synthetic',0,'2031','2030');
+             INSERT INTO key_value VALUES('syncedAvailableModels','codex:cx-2','["safe-synced"]'),
+                ('settings','fallbackStrategy','"round-robin"'),
+                ('settings','providerStrategies','{"codex":{"fallbackStrategy":"fill-first"}}');"#);
+    let exec = Behavior::new(ProviderKind::Codex, None);
+    let app = router(f.state(vec![exec.clone()]));
+    let call = || {
+        call_json(
+            &app,
+            "/v1/chat/completions",
+            "POST",
+            "fixture-local-caller",
+            body("cx/safe-synced"),
+        )
+    };
+    for _ in 0..3 {
+        assert_eq!(call().await.0, StatusCode::OK);
+    }
+    assert_eq!(*exec.calls.lock().unwrap(), ["cx-2", "cx-2", "cx-2"]);
+    f.sql("UPDATE provider_connections SET priority=1 WHERE id='cx-1'");
+    assert_eq!(call().await.0, StatusCode::OK);
+    assert_eq!(exec.calls.lock().unwrap().last().unwrap(), "cx-1");
+    for status in ["banned", " Expired ", "credits_exhausted"] {
+        f.sql(&format!(
+            "UPDATE provider_connections SET test_status='{status}' WHERE id='cx-1'"
+        ));
+        assert_eq!(call().await.0, StatusCode::OK);
+        assert_eq!(exec.calls.lock().unwrap().last().unwrap(), "cx-2");
+    }
+    f.sql(r#"UPDATE key_value SET value='["other"]' WHERE key='codex:cx-2'"#);
+    assert_eq!(call().await.0, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
 async fn a_limited_account_fails_over_to_the_next_account_and_stays_parked() {
     let f = Fixture::node(false);
     f.sql("INSERT INTO provider_connections(id,provider,is_active,access_token,priority,created_at,updated_at) VALUES('cx-2','codex',1,'another-synthetic',1,'2030','2030');
@@ -212,4 +249,14 @@ async fn a_limited_account_fails_over_to_the_next_account_and_stays_parked() {
         assert_eq!(s, StatusCode::OK, "{v}");
     }
     assert_eq!(*exec.0.lock().unwrap(), vec!["cx-1", "cx-2", "cx-2"]);
+    let db = rusqlite::Connection::open(&f.path).unwrap();
+    let failed: i64 = db
+        .query_row(
+            "SELECT count(*) FROM usage_history WHERE provider='codex' AND connection_id='cx-1'
+         AND success=0 AND status='429' AND error_code='429' AND tokens_input=0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(failed, 1);
 }

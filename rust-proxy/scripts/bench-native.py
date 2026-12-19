@@ -244,11 +244,43 @@ def exercise(key, server, pid):
     slow = request(key, chat, payload("fixture-long fixture-slow", True))
     assert slow[0] < slow[1] - 100
     print("slow stream ms", slow[:3])
+    print(memory_mib(pid))
+    print("CPU seconds", cpu_seconds(pid))
+
+
+def memory_mib(pid):
     memory = Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines()
-    print({line.split(":")[0]: round(int(line.split()[1]) / 1024, 2)
-           for line in memory if line.startswith(("Rss:", "Pss:"))})
+    return {line.split(":")[0]: round(int(line.split()[1]) / 1024, 2)
+            for line in memory if line.startswith(("Rss:", "Pss:"))}
+
+
+def cpu_seconds(pid):
     ticks = Path(f"/proc/{pid}/stat").read_text().split()
-    print("CPU seconds", sum(map(int, ticks[13:15])) / os.sysconf("SC_CLK_TCK"))
+    return sum(map(int, ticks[13:15])) / os.sysconf("SC_CLK_TCK")
+
+
+def short_json_batches(key, server, pid):
+    batch_size = 100
+    for _ in range(5):
+        connections = len(server.connections)
+        cpu = cpu_seconds(pid)
+        start = time.perf_counter()
+        for _ in range(batch_size):
+            result = request(key, "/v1/chat/completions", payload("short"))
+            assert result["choices"][0]["message"]["content"] == "OK"
+            assert result["usage"]["total_tokens"] == 5
+        elapsed = time.perf_counter() - start
+        print("warm JSON", batch_size, "ms/request", round(1000 * elapsed / batch_size, 2),
+              "CPU ms/request", round(1000 * (cpu_seconds(pid) - cpu) / batch_size, 2),
+              memory_mib(pid), "new TLS", len(server.connections) - connections)
+
+
+def usage_count(db):
+    connection = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+    try:
+        return connection.execute("SELECT count(*) FROM usage_history").fetchone()[0]
+    finally:
+        connection.close()
 
 
 def main(backup):
@@ -273,7 +305,10 @@ def main(backup):
                         break
                     except ConnectionRefusedError:
                         time.sleep(.05)
+                initial = usage_count(db)
                 exercise(key, server, process.pid)
+                short_json_batches(key, server, process.pid)
+                print("usage rows added", usage_count(db) - initial)
             finally:
                 process.terminate()
                 server.shutdown()

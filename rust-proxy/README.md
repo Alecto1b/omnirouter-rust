@@ -40,8 +40,8 @@ redirects, and never copies upstream error bodies into client responses.
 
 The binary reads `RUST_PROXY_HOST` (default `127.0.0.1`, use `0.0.0.0` for
 local Docker clients), `RUST_PROXY_PORT` (default 20128), `OMNIROUTE_DB_PATH`
-and the same `~/.omniroute/.env` as Node.js. Requests pick the account with the
-best priority, rotate within equal priority, and fail over to the next account
+and the same `~/.omniroute/.env` as Node.js. The default `fill-first` strategy
+selects the first eligible account by priority. Requests fail over to the next account
 on 401, 402, 403, 429 and 5xx. Tokens refresh five minutes before expiry
 unless `OMNIROUTE_TOKEN_REFRESH=off`.
 

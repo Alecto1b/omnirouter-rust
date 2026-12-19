@@ -113,7 +113,7 @@ impl Db {
         }
         let hash = hex::encode(Sha256::digest(raw_key.expose().as_bytes()));
         self.read(move |conn| {
-            let mut stmt = conn.prepare("SELECT id,name,allowed_models,no_log,expires_at FROM api_keys
+            let mut stmt = conn.prepare_cached("SELECT id,name,allowed_models,no_log,expires_at FROM api_keys
                      WHERE key_hash = ?1 AND is_active = 1 AND is_banned = 0 AND revoked_at IS NULL LIMIT 2")?;
             let mut rows = stmt.query([hash])?;
             let Some(row) = rows.next()? else { return Ok(None); };
@@ -132,8 +132,9 @@ impl Db {
     pub async fn key_values(&self, namespace: &str) -> Result<Vec<(String, String)>, DbError> {
         let ns = namespace.to_owned();
         self.read(move |conn| {
-            let mut stmt =
-                conn.prepare("SELECT key, value FROM key_value WHERE namespace = ?1 ORDER BY key")?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT key, value FROM key_value WHERE namespace = ?1 ORDER BY key",
+            )?;
             Ok(stmt
                 .query_map([ns], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?)

@@ -177,6 +177,101 @@ async fn node_schema_catalog_and_management_do_not_leak_tenants_or_secrets() {
     assert_eq!(v["data"][0]["context_length"], 512);
 }
 #[tokio::test]
+async fn chat_records_usage_once_per_attempt_even_when_stream_usage_is_hidden() {
+    let f = Fixture::node(false);
+    f.sql("ALTER TABLE usage_history ADD COLUMN endpoint TEXT");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/chat", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let mock = Router::new().route(
+        "/chat",
+        post(|Json(body): Json<Value>| async move {
+            let mut reply = json!({
+                "id":"fixture","created":1,"object":"chat.completion","model":"fixture/model",
+                "choices":[], "usage":{"prompt_tokens":11,"completion_tokens":5,"total_tokens":16,
+                    "prompt_tokens_details":{"cached_tokens":7},
+                    "completion_tokens_details":{"reasoning_tokens":2}}
+            });
+            if body["stream"] != true {
+                return Json(reply).into_response();
+            }
+            assert_eq!(body["stream_options"]["include_usage"], true);
+            reply["object"] = json!("chat.completion.chunk");
+            let mut text = reply.clone();
+            text.as_object_mut().unwrap().remove("usage");
+            text["choices"] = json!([{"index":0,"delta":{"content":"visible"}}]);
+            let end = if body["messages"][0]["content"] == "truncate" {
+                ""
+            } else {
+                "data: [DONE]\n\n"
+            };
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("data: {text}\n\ndata: {reply}\n\n{end}"),
+            )
+                .into_response()
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let app = router(f.state(vec![Arc::new(
+        OpenAiCompatibleProvider::new(endpoint).unwrap(),
+    )]));
+    let path = "/v1/chat/completions";
+    for (stream, include, truncate) in [
+        (false, true, false),
+        (true, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let mut input = prompt(stream);
+        input["model"] = json!("openai-compatible/fixture/model");
+        if stream {
+            input["stream_options"] = json!({"include_usage": include});
+        }
+        if truncate {
+            input["messages"][0]["content"] = json!("truncate");
+        }
+        let res = app
+            .clone()
+            .oneshot(request("POST", path, input, "fixture-local-caller"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let output = bytes(res).await;
+        assert_eq!(output.contains("prompt_tokens"), include);
+        if stream {
+            assert!(output.contains("visible"));
+            assert_eq!(output.contains("[DONE]"), !truncate);
+            assert_eq!(output.contains("upstream_error"), truncate);
+        }
+    }
+    let db = rusqlite::Connection::open(&f.path).unwrap();
+    let totals: (i64, i64, i64, i64, i64, i64) = db
+        .query_row(
+            "SELECT count(*),sum(success),sum(tokens_input),sum(tokens_output),
+            sum(tokens_cache_read),sum(tokens_reasoning) FROM usage_history
+         WHERE model='fixture/model' AND provider='openai-compatible'
+           AND api_key_id='any' AND connection_id='mock-1' AND endpoint=?1
+           AND latency_ms>=ttft_ms",
+            [path],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(totals, (4, 3, 44, 20, 28, 8));
+    task.abort();
+}
+
+#[tokio::test]
 async fn production_router_authorizes_before_body_and_dispatches_both_aliases_to_http_mock() {
     let f = Fixture::node(false);
     let count = Arc::new(AtomicUsize::new(0));
