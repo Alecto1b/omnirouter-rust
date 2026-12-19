@@ -19,6 +19,7 @@ const AUTH_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 pub(crate) struct Dispatch {
     refresh: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     decks: Decks,
+    pub(crate) combo_decks: Decks<String>,
     model_locks: ModelLocks,
     breakers: crate::breaker::Breakers,
 }

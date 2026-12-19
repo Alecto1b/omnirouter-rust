@@ -495,6 +495,98 @@ async fn protected_combo_step_stops_on_transient_errors_and_advances_on_quota() 
     }
 }
 
+fn two_provider_combos(sql: &str) -> (Fixture, Arc<Behavior>, Arc<Behavior>, Router) {
+    let f = Fixture::node(false);
+    f.sql(r#"INSERT INTO provider_connections(id,provider,auth_type,access_token,created_at,updated_at)
+        VALUES('kr-1','kiro','oauth','synthetic','2030','2030');
+        INSERT INTO key_value VALUES('modelAliases','second','"kr/fixture-sonnet"')"#);
+    f.sql(sql);
+    let first = Behavior::new(ProviderKind::Codex, None);
+    let second = Behavior::new(ProviderKind::Kiro, None);
+    let app = router(f.state(vec![first.clone(), second.clone()]));
+    (f, first, second, app)
+}
+
+async fn combo_status(app: &Router, name: &str) -> u16 {
+    call_json(
+        app,
+        "/v1/chat/completions",
+        "POST",
+        "fixture-local-caller",
+        body(name),
+    )
+    .await
+    .0
+    .as_u16()
+}
+
+#[tokio::test]
+async fn strict_random_combo_alternates_targets_and_unknown_strategy_is_priority() {
+    let (_f, first, second, app) = two_provider_combos(
+        r#"INSERT INTO combos VALUES ('deck','decked','{"strategy":" Strict-Random ","models":["cx/safe-synced","second"]}',2,'2030','2030'),
+        ('odd','odd','{"strategy":"not-a-strategy","models":["cx/safe-synced","second"]}',3,'2030','2030')"#,
+    );
+    let mut picks = Vec::new();
+    for _ in 0..6 {
+        let before = first.calls.lock().unwrap().len();
+        assert_eq!(combo_status(&app, "decked").await, 200);
+        picks.push(first.calls.lock().unwrap().len() > before);
+    }
+    assert!(picks.windows(2).all(|w| w[0] != w[1]), "{picks:?}");
+    let before = first.calls.lock().unwrap().len();
+    for _ in 0..3 {
+        assert_eq!(combo_status(&app, "odd").await, 200);
+    }
+    assert_eq!(first.calls.lock().unwrap().len(), before + 3);
+    assert_eq!(second.calls.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn only_priority_honors_quota_only_steps_and_nested_strategies_flatten() {
+    for (strategy, expected) in [("priority", 500), ("fill-first", 200), ("random", 200)] {
+        let f = Fixture::node(false);
+        f.sql(&format!(r#"INSERT INTO provider_connections(id,provider,auth_type,access_token,created_at,updated_at)
+            VALUES('kr-1','kiro','oauth','synthetic','2030','2030');
+            INSERT INTO key_value VALUES('modelAliases','second','"kr/fixture-sonnet"');
+            INSERT INTO combos VALUES ('g','guarded','{{"strategy":"{strategy}","models":[{{"model":"cx/safe-synced","fallbackOnlyOnQuotaExhaustion":true}},{{"model":"second","fallbackOnlyOnQuotaExhaustion":true}}]}}',2,'2030','2030')"#));
+        let main = Behavior::new(ProviderKind::Codex, Some(500));
+        let backup = Behavior::new(ProviderKind::Kiro, None);
+        let app = router(f.state(vec![main.clone(), backup.clone()]));
+        let mut statuses = Vec::new();
+        for _ in 0..4 {
+            statuses.push(combo_status(&app, "guarded").await);
+        }
+        if expected == 200 {
+            assert!(
+                statuses.iter().all(|s| *s == 200),
+                "{strategy} {statuses:?}"
+            );
+        } else {
+            assert!(statuses.contains(&500), "{strategy} {statuses:?}");
+        }
+    }
+    let (_f, first, second, app) = two_provider_combos(
+        r#"INSERT INTO combos VALUES ('inner','inner','{"strategy":"weighted","models":["second"]}',2,'2030','2030'),
+        ('outer','outer','{"models":[{"kind":"combo-ref","comboName":"inner"},"cx/safe-synced"]}',3,'2030','2030'),
+        ('w','weighted-root','{"strategy":"weighted","models":["second"]}',4,'2030','2030'),
+        ('d0','d0','{"models":[{"kind":"combo-ref","comboName":"d1"}]}',5,'2030','2030'),
+        ('d1','d1','{"models":[{"kind":"combo-ref","comboName":"d2"}]}',6,'2030','2030'),
+        ('d2','d2','{"models":[{"kind":"combo-ref","comboName":"d3"}]}',7,'2030','2030'),
+        ('d3','d3','{"models":[{"kind":"combo-ref","comboName":"d4"}]}',8,'2030','2030'),
+        ('d4','d4','{"models":[{"kind":"combo-ref","comboName":"d5"},"second"]}',9,'2030','2030'),
+        ('d5','d5','{"models":["cx/safe-synced"]}',10,'2030','2030'),
+        ('t','too-deep','{"models":[{"kind":"combo-ref","comboName":"d0"}]}',11,'2030','2030')"#,
+    );
+    assert_eq!(combo_status(&app, "outer").await, 200);
+    assert_eq!(second.calls.lock().unwrap().len(), 1);
+    assert!(first.calls.lock().unwrap().is_empty());
+    assert_ne!(combo_status(&app, "weighted-root").await, 200);
+    assert_eq!(combo_status(&app, "d0").await, 200);
+    assert_eq!(second.calls.lock().unwrap().len(), 2);
+    assert_ne!(combo_status(&app, "too-deep").await, 200);
+    assert!(first.calls.lock().unwrap().is_empty());
+}
+
 fn paired_accounts() -> Fixture {
     let f = Fixture::node(false);
     f.sql(r#"UPDATE provider_connections SET priority=1 WHERE id='cx-1';

@@ -105,15 +105,16 @@ struct Deck {
     last: Option<String>,
 }
 
-#[derive(Default)]
-pub(crate) struct Decks(Mutex<HashMap<ProviderKind, Deck>>);
+pub(crate) struct Decks<K = ProviderKind>(Mutex<HashMap<K, Deck>>);
 
-impl Decks {
-    pub fn next(
-        &self,
-        provider: ProviderKind,
-        ids: &[String],
-    ) -> Result<usize, crate::error::AppError> {
+impl<K> Default for Decks<K> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<K: std::hash::Hash + Eq> Decks<K> {
+    pub fn next(&self, key: K, ids: &[String]) -> Result<usize, crate::error::AppError> {
         use crate::error::AppError;
         if ids.len() < 2 {
             return Ok(0);
@@ -121,7 +122,7 @@ impl Decks {
         let mut members = ids.to_vec();
         members.sort_unstable();
         let mut decks = self.0.lock().map_err(|_| AppError::NotReady)?;
-        let deck = decks.entry(provider).or_default();
+        let deck = decks.entry(key).or_default();
         if deck.members != members || deck.unused.is_empty() {
             deck.unused = members.clone();
             shuffle(&mut deck.unused);

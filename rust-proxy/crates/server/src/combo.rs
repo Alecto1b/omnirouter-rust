@@ -79,6 +79,36 @@ pub(crate) struct Target {
     pub protected: bool,
 }
 
+const MAX_DEPTH: usize = 3;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Order {
+    Priority,
+    FillFirst,
+    Random,
+    StrictRandom,
+}
+
+/// Mirrors routingStrategies.ts normalizeRoutingStrategy: unknown names mean priority,
+/// while known strategies this proxy cannot order yet fail closed instead of silently
+/// degrading to declared order.
+fn order(combo: &Value) -> Option<Order> {
+    let Some(raw) = combo["strategy"].as_str() else {
+        return Some(Order::Priority);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fill-first" => Some(Order::FillFirst),
+        "random" => Some(Order::Random),
+        "strict-random" => Some(Order::StrictRandom),
+        "weighted" | "round-robin" | "context-relay" | "p2c" | "least-used" | "usage"
+        | "cost-optimized" | "reset-aware" | "reset-window" | "weekly-reset"
+        | "reset-window-order" | "headroom" | "quota-weighted" | "auto" | "lkgp"
+        | "context-optimized" | "context" | "cache-optimized" | "fusion" | "pipeline"
+        | "quota-share" => None,
+        _ => Some(Order::Priority),
+    }
+}
+
 fn connection_filter(step: &Value) -> Option<Vec<String>> {
     let allowed = match &step["allowedConnectionIds"] {
         Value::Null => Vec::new(),
@@ -180,7 +210,13 @@ impl<'a> Routes<'a> {
         })
     }
 
-    fn model(&self, name: &str, available: &[Entry], step: &Value) -> Option<Target> {
+    fn model(
+        &self,
+        name: &str,
+        available: &[Entry],
+        step: &Value,
+        honors_protection: bool,
+    ) -> Option<Target> {
         if self
             .key
             .is_some_and(|k| k.blocked.iter().any(|rule| wildcard(name, rule)))
@@ -211,38 +247,32 @@ impl<'a> Routes<'a> {
         (entry.kind?.as_str() == entry.owner && eligible).then(|| Target {
             model: entry.canonical.clone(),
             connections,
-            protected: step["fallbackOnlyOnQuotaExhaustion"] == true,
+            protected: honors_protection && step["fallbackOnlyOnQuotaExhaustion"] == true,
         })
     }
 
-    fn expand(&self, root: &str, available: &[Entry]) -> Vec<Target> {
+    fn expand(&self, root: &str, available: &[Entry]) -> Option<(Order, Vec<Target>)> {
+        let order = order(self.combos.get(root)?)?;
+        let honors = order == Order::Priority;
+        let protected = |step: &Value| honors && step["fallbackOnlyOnQuotaExhaustion"] == true;
         let mut seen = BTreeSet::new();
         let mut results = Vec::new();
-        let mut stack = vec![(root.to_owned(), true, &Value::Null)];
-        while let Some((name, reference, step)) = stack.pop() {
+        let mut stack = vec![(root.to_owned(), true, &Value::Null, 0)];
+        while let Some((name, reference, step, depth)) = stack.pop() {
             let Some(combo) = self.combos.get(&name) else {
-                if !reference && let Some(target) = self.model(&name, available, step) {
+                if !reference && let Some(target) = self.model(&name, available, step, honors) {
                     if !results.contains(&target) {
                         results.push(target);
                     }
-                } else if step["fallbackOnlyOnQuotaExhaustion"] == true {
+                } else if protected(step) {
                     break;
                 }
                 continue;
             };
-            if !connection_filter(step).is_some_and(|ids| ids.is_empty())
-                || step["fallbackOnlyOnQuotaExhaustion"] == true
-            {
+            if !connection_filter(step).is_some_and(|ids| ids.is_empty()) || protected(step) {
                 break;
             }
-            if !self.allowed(&name)
-                || !seen.insert(name)
-                || !active(combo)
-                || !matches!(
-                    combo["strategy"].as_str(),
-                    None | Some("priority" | "fill-first")
-                )
-            {
+            if !self.allowed(&name) || !seen.insert(name) || !active(combo) {
                 continue;
             }
             let Some(steps) = combo["models"].as_array() else {
@@ -250,13 +280,15 @@ impl<'a> Routes<'a> {
             };
             for step in steps.iter().rev() {
                 if let Some((name, reference)) = step_target(step) {
-                    stack.push((name, reference, step));
-                } else if active(step) && step["fallbackOnlyOnQuotaExhaustion"] == true {
+                    if !reference || depth <= MAX_DEPTH {
+                        stack.push((name, reference, step, depth + 1));
+                    }
+                } else if active(step) && protected(step) {
                     stack.clear();
                 }
             }
         }
-        results
+        Some((order, results))
     }
 }
 
@@ -303,7 +335,10 @@ pub(super) async fn list(
 ) -> Result<(), AppError> {
     let routes = Routes::load(runtime, key, true).await?;
     for (name, combo) in &routes.combos {
-        if routes.expand(name, available).is_empty() {
+        if routes
+            .expand(name, available)
+            .is_none_or(|(_, t)| t.is_empty())
+        {
             continue;
         }
         let mut row = metadata(name, "combo", name, &Value::Null, false);
@@ -331,10 +366,26 @@ pub(crate) async fn targets(
     }
     let available = entries(runtime, key, true, None).await?;
     let ordered = if combo {
-        routes.expand(name, &available)
+        let Some((order, mut targets)) = routes.expand(name, &available) else {
+            return Err(AppError::ModelNotFound(model.into()));
+        };
+        match order {
+            Order::Random => crate::selection::shuffle(&mut targets),
+            Order::StrictRandom if targets.len() > 1 => {
+                let keys: Vec<_> = targets
+                    .iter()
+                    .map(|t| format!("{}\n{}", t.model, t.connections.join(",")))
+                    .collect();
+                let first = runtime.dispatch.combo_decks.next(name.to_owned(), &keys)?;
+                targets.swap(0, first);
+                crate::selection::shuffle(&mut targets[1..]);
+            }
+            _ => (),
+        }
+        targets
     } else {
         routes
-            .model(model, &available, &Value::Null)
+            .model(model, &available, &Value::Null, true)
             .into_iter()
             .collect()
     };
