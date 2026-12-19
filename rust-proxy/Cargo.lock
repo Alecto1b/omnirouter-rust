@@ -1166,6 +1166,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "base64",
  "chrono",
  "futures-util",
  "hex",

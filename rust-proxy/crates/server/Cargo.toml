@@ -12,6 +12,7 @@ omniroute-providers.workspace = true
 async-trait.workspace = true
 async-stream.workspace = true
 axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true

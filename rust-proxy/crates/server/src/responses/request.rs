@@ -1,5 +1,6 @@
 use crate::error::AppError;
 use axum::http::{HeaderMap, header};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use omniroute_core::types::ChatCompletionRequest;
 use serde_json::{Value, json};
 
@@ -166,6 +167,38 @@ fn add_result(messages: &mut Vec<Value>, id: &Value, output: &Value) -> Result<(
     Ok(())
 }
 
+fn readable_summary(item: &Value) -> Result<String, AppError> {
+    const PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:";
+    let encoded = item["encrypted_content"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("ocx1:"))
+        .ok_or_else(invalid)?;
+    let bytes = STANDARD.decode(encoded).map_err(|_| invalid())?;
+    let summary = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    if summary
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+        .is_empty()
+    {
+        return Err(invalid());
+    }
+    Ok(format!("{PREFIX}\n\n{summary}"))
+}
+
+fn agent_text(item: &Value) -> Option<String> {
+    if let Some(text) = item["content"].as_str().or_else(|| item["text"].as_str()) {
+        return Some(text.to_owned());
+    }
+    let parts = item["content"]
+        .as_array()?
+        .iter()
+        .map(|part| match part["type"].as_str() {
+            Some("text" | "input_text" | "output_text") => part["text"].as_str(),
+            _ => part.as_str(),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(parts.join("\n"))
+}
+
 fn add_item(
     item: &Value,
     messages: &mut Vec<Value>,
@@ -176,9 +209,23 @@ fn add_item(
         return Ok(());
     }
     match item["type"].as_str().unwrap_or("message") {
+        "context_compaction"
+            if item.get("id").is_none_or(Value::is_string)
+                && item
+                    .as_object()
+                    .is_some_and(|obj| obj.keys().all(|k| matches!(k.as_str(), "id" | "type"))) => {
+        }
+        "compaction" | "compaction_summary" | "context_compaction" => {
+            let text = readable_summary(item)?;
+            messages.push(json!({"role":"user","content":[{"type":"text","text":text}]}));
+        }
+        kind if kind == "agent_message" || item["role"] == "agent_message" => {
+            if let Some(text) = agent_text(item).filter(|s| !s.trim().is_empty()) {
+                messages.push(json!({"role":"assistant","content":[{"type":"text","text":text}]}));
+            }
+        }
         "message" => {
             let role = match item["role"].as_str().unwrap_or("user") {
-                "agent_message" => "assistant",
                 "tool" => return add_result(messages, &item["tool_call_id"], &item["content"]),
                 role => role,
             };
@@ -226,7 +273,7 @@ fn add_item(
         }
         "function_call_output" => add_result(messages, &item["call_id"], &item["output"])?,
         "additional_tools" => add_tools(&item["tools"], tools)?,
-        "reasoning" => (),
+        "reasoning" | "tool_search_call" | "tool_search_result" | "web_search_call" => (),
         _ => return Err(invalid()),
     }
     Ok(())

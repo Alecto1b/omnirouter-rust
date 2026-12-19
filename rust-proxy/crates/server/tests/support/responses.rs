@@ -97,6 +97,63 @@ async fn fixture(f: &Fixture) -> (Router, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
+async fn responses_restore_readable_compaction_in_order_and_skip_opaque_agent_messages() {
+    let f = Fixture::node(false);
+    let (app, task) = fixture(&f).await;
+    for kind in ["compaction", "compaction_summary", "context_compaction"] {
+        let input = json!({"model":MODEL,"input":[
+            {"type":"context_compaction","id":"marker"},
+            {"type":kind,"encrypted_content":"ocx1:TmV4dCDinJM="},
+            {"type":"agent_message","content":["first",{"type":"output_text","text":"second"}]},
+            {"role":"agent_message","content":["private",{"type":"encrypted_content","data":"opaque"}]},
+            {"type":"tool_search_call","id":"private-call"},
+            {"type":"tool_search_result","output":"private-result"},
+            {"type":"web_search_call","action":{"type":"search","query":"private-query"}},
+            {"role":"agent_message","text":"ready"},"continue"]});
+        let (status, reply) = call_json(&app, PATH, "POST", KEY, input).await;
+        assert_eq!(status, StatusCode::OK);
+        let raw = reply["output"][1]["content"][0]["text"].as_str().unwrap();
+        assert!(!raw.contains("private") && !raw.contains("opaque") && !raw.contains("ocx1:"));
+        let upstream: Value = serde_json::from_str(raw).unwrap();
+        let messages = upstream["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0]["role"], "user");
+        let summary = messages[0]["content"][0]["text"].as_str().unwrap();
+        assert!(summary.starts_with("Another language model started"));
+        assert!(summary.ends_with("\n\nNext ✓"));
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"][0]["text"], "first\nsecond");
+        assert_eq!(messages[2]["content"][0]["text"], "ready");
+        assert_eq!(messages[3]["content"], "continue");
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn responses_reject_unreadable_history_before_sending_translated_requests() {
+    let f = Fixture::node(false);
+    let (app, task) = fixture(&f).await;
+    for item in [
+        json!({"type":"context_compaction","summary":"redacted"}),
+        json!({"type":"context_compaction","id":false}),
+        json!({"type":"compaction","encrypted_content":"opaque-fixture"}),
+        json!({"type":"compaction","encrypted_content":"ocx1:YR=="}),
+        json!({"type":"compaction","encrypted_content":"ocx1:/w=="}),
+        json!({"type":"compaction","encrypted_content":"ocx1:IA=="}),
+        json!({"type":"compaction","encrypted_content":"ocx1:YQ"}),
+        json!({"type":"compaction","encrypted_content":"ocx1:77u/"}),
+    ] {
+        let input = json!({"model":MODEL,"input":[item,"continue"]});
+        let (status, body) = call_json(&app, PATH, "POST", KEY, input).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        if let Some(payload) = item["encrypted_content"].as_str() {
+            assert!(!body.to_string().contains(payload));
+        }
+    }
+    task.abort();
+}
+
+#[tokio::test]
 async fn responses_json_converts_tool_history_and_returns_incomplete_output() {
     let f = Fixture::node(false);
     let (app, task) = fixture(&f).await;
