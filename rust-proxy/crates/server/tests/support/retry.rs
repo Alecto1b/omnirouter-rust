@@ -535,6 +535,36 @@ async fn combo_picks(app: &Router, name: &str, first: &Behavior, count: usize) -
 }
 
 #[tokio::test]
+async fn least_used_tracks_steps_not_shared_models_or_other_combos() {
+    let f = paired_accounts();
+    for (name, strategy) in [("balance", "least-used"), ("another", "usage")] {
+        f.sql(&format!(r#"INSERT INTO combos VALUES ('{name}','{name}','{{"strategy":"{strategy}","models":[{{"id":"a","model":"cx/safe-synced","connectionId":"cx-1"}},{{"id":"b","model":"cx/safe-synced","connectionId":"cx-2"}}]}}',2,'2030','2030')"#));
+    }
+    let exec = Behavior::new(ProviderKind::Codex, None);
+    let app = router(f.state(vec![exec.clone()]));
+    for name in ["balance", "another", "combo/balance", "balance", "another"] {
+        assert_eq!(combo_status(&app, name).await, 200);
+    }
+    assert_eq!(
+        *exec.calls.lock().unwrap(),
+        ["cx-1", "cx-1", "cx-2", "cx-1", "cx-2"]
+    );
+}
+
+#[tokio::test]
+async fn p2c_prefers_the_successful_fallback_after_strategy_change() {
+    let (f, _, second, _) = two_provider_combos(
+        r#"INSERT INTO combos VALUES ('p','pick','{"strategy":"priority","models":["cx/safe-synced","second"]}',2,'2030','2030')"#,
+    );
+    let first = Behavior::new(ProviderKind::Codex, Some(500));
+    let app = router(f.state(vec![first.clone(), second.clone()]));
+    assert_eq!(combo_status(&app, "pick").await, 200);
+    f.sql(r#"UPDATE combos SET data=json_set(data,'$.strategy','p2c') WHERE name='pick'"#);
+    assert_eq!(combo_picks(&app, "pick", &first, 4).await, "BBBB");
+    assert_eq!(second.calls.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
 async fn round_robin_batches_follow_settings_without_sharing_combo_counters() {
     let (f, first, _, app) = two_provider_combos(
         r#"INSERT INTO combos VALUES ('r','rr','{"strategy":"round-robin","models":["cx/safe-synced","second"]}',2,'2030','2030'),

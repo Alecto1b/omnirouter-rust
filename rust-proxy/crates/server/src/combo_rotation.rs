@@ -284,6 +284,7 @@ mod tests {
         for expected in [[1, 2, 0, 3], [1, 0, 2, 3]] {
             let mut targets = [0, 1, 2, 3].map(|group| Target {
                 model: group.to_string(),
+                execution_key: None,
                 group,
                 connections: vec![],
                 protected: false,

@@ -3,6 +3,10 @@ use super::{
     entries_with_settings, json, metadata, safe_model, wildcard,
 };
 
+#[path = "combo_metrics.rs"]
+mod metrics;
+pub(crate) use metrics::Metrics;
+
 #[path = "combo_rotation.rs"]
 mod rotation;
 pub(crate) use rotation::Rotations;
@@ -76,9 +80,9 @@ fn specificity(pattern: &str) -> i32 {
         .sum()
 }
 
-#[derive(PartialEq)]
 pub(crate) struct Target {
     pub model: String,
+    pub execution_key: Option<String>,
     pub connections: Vec<String>,
     pub protected: bool,
     group: usize,
@@ -95,6 +99,8 @@ enum Order {
     StrictRandom,
     Weighted,
     RoundRobin,
+    LeastUsed,
+    PowerOfTwo,
 }
 
 /// Mirrors routingStrategies.ts normalizeRoutingStrategy: unknown names mean priority,
@@ -110,10 +116,12 @@ fn order(combo: &Value) -> Option<Order> {
         "strict-random" => Some(Order::StrictRandom),
         "weighted" => Some(Order::Weighted),
         "round-robin" => Some(Order::RoundRobin),
-        "context-relay" | "p2c" | "least-used" | "usage" | "cost-optimized" | "reset-aware"
-        | "reset-window" | "weekly-reset" | "reset-window-order" | "headroom"
-        | "quota-weighted" | "auto" | "lkgp" | "context-optimized" | "context"
-        | "cache-optimized" | "fusion" | "pipeline" | "quota-share" => None,
+        "p2c" => Some(Order::PowerOfTwo),
+        "least-used" | "usage" => Some(Order::LeastUsed),
+        "context-relay" | "cost-optimized" | "reset-aware" | "reset-window" | "weekly-reset"
+        | "reset-window-order" | "headroom" | "quota-weighted" | "auto" | "lkgp"
+        | "context-optimized" | "context" | "cache-optimized" | "fusion" | "pipeline"
+        | "quota-share" => None,
         _ => Some(Order::Priority),
     }
 }
@@ -255,6 +263,7 @@ impl<'a> Routes<'a> {
             .any(|(id, _)| connections.is_empty() || connections.contains(id));
         (entry.kind?.as_str() == entry.owner && eligible).then(|| Target {
             model: entry.canonical.clone(),
+            execution_key: None,
             connections,
             protected: honors_protection && step["fallbackOnlyOnQuotaExhaustion"] == true,
             group: 0,
@@ -267,13 +276,22 @@ impl<'a> Routes<'a> {
         let honors = order == Order::Priority;
         let protected = |step: &Value| honors && step["fallbackOnlyOnQuotaExhaustion"] == true;
         let mut seen = BTreeSet::new();
-        let mut results = Vec::new();
-        let mut stack = vec![(root.to_owned(), true, &Value::Null, 0, 0)];
-        while let Some((name, reference, step, depth, group)) = stack.pop() {
+        let measured = matches!(order, Order::LeastUsed | Order::PowerOfTwo);
+        let mut results: Vec<Target> = Vec::new();
+        let mut stack = vec![(root.to_owned(), true, &Value::Null, 0, 0, String::new())];
+        while let Some((name, reference, step, depth, group, path)) = stack.pop() {
             let Some(combo) = self.combos.get(&name) else {
                 if !reference && let Some(mut target) = self.model(&name, available, step, honors) {
                     target.group = group;
-                    if !results.contains(&target) {
+                    target.execution_key = Some(path);
+                    if measured
+                        || !results.iter().any(|t| {
+                            t.group == group
+                                && t.model == target.model
+                                && t.connections == target.connections
+                                && t.protected == target.protected
+                        })
+                    {
                         results.push(target);
                     }
                 } else if protected(step) {
@@ -309,13 +327,15 @@ impl<'a> Routes<'a> {
                 let step = &steps[index];
                 if let Some((name, reference)) = step_target(step) {
                     if depth <= MAX_DEPTH || !(reference || self.combos.contains_key(&name)) {
-                        let group =
-                            if depth == 0 && matches!(order, Order::Weighted | Order::RoundRobin) {
-                                index
-                            } else {
-                                group
-                            };
-                        stack.push((name, reference, step, depth + 1, group));
+                        let group = if depth == 0
+                            && (measured || matches!(order, Order::Weighted | Order::RoundRobin))
+                        {
+                            index
+                        } else {
+                            group
+                        };
+                        let key = metrics::step_key(&path, step, index, &name);
+                        stack.push((name, reference, step, depth + 1, group, key));
                     }
                 } else if active(step) && protected(step) {
                     stack.clear();
@@ -414,6 +434,12 @@ pub(crate) async fn targets(
                     &mut targets,
                 )?;
             }
+            Order::LeastUsed => runtime.dispatch.metrics.least_used(name, &mut targets)?,
+            Order::PowerOfTwo => runtime.dispatch.metrics.power_of_two(
+                name,
+                &mut targets,
+                &runtime.dispatch.breakers,
+            )?,
             Order::Random => crate::selection::shuffle(&mut targets),
             Order::StrictRandom if targets.len() > 1 => {
                 let keys: Vec<_> = targets

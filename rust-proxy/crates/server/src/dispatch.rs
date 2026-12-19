@@ -22,7 +22,8 @@ pub(crate) struct Dispatch {
     pub(crate) combo_decks: Decks<String>,
     pub(crate) rotations: catalog::Rotations,
     model_locks: ModelLocks,
-    breakers: crate::breaker::Breakers,
+    pub(crate) breakers: crate::breaker::Breakers,
+    pub(crate) metrics: catalog::Metrics,
 }
 impl Dispatch {
     fn refresh_lock(&self, id: &str) -> Result<Arc<AsyncMutex<()>>, AppError> {
@@ -448,6 +449,11 @@ pub(super) async fn run(
     if (!request.model.contains('/') || request.model.starts_with("combo/"))
         && let Some(targets) = catalog::targets(runtime, key, &request.model).await?
     {
+        let started = std::time::Instant::now();
+        let combo = request
+            .model
+            .strip_prefix("combo/")
+            .unwrap_or(&request.model);
         let mut alternate = request.clone();
         let mut last = AppError::ModelNotFound(request.model.clone());
         for target in targets {
@@ -468,6 +474,15 @@ pub(super) async fn run(
                 }
                 Err(e) => Err(e),
             };
+            if let Some(execution_key) = target.execution_key {
+                runtime.dispatch.metrics.record(
+                    combo,
+                    execution_key,
+                    &alternate.model,
+                    result.is_ok(),
+                    started.elapsed(),
+                );
+            }
             if result.is_ok()
                 && let Some(served) = target.rotation
             {

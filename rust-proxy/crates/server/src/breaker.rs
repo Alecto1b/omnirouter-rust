@@ -86,7 +86,24 @@ pub struct Ticket {
     profile: Profile,
 }
 
+pub(crate) enum Health {
+    Closed,
+    HalfOpen,
+    Open,
+}
+
 impl Breakers {
+    pub(crate) fn health(&self, provider: ProviderKind) -> Result<Health, AppError> {
+        let states = self.0.lock().map_err(|_| AppError::NotReady)?;
+        Ok(
+            match states.get(&(provider, None)).and_then(|state| state.until) {
+                Some(until) if until > Instant::now() => Health::Open,
+                Some(_) => Health::HalfOpen,
+                None => Health::Closed,
+            },
+        )
+    }
+
     pub fn acquire(
         &self,
         provider: ProviderKind,

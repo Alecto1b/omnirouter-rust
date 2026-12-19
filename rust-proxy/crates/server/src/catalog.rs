@@ -16,7 +16,7 @@ use std::{
 
 #[path = "combo.rs"]
 mod combo;
-pub(crate) use combo::{Rotations, targets};
+pub(crate) use combo::{Metrics, Rotations, targets};
 
 /// Snapshot of the declared chat IDs in the co-located native and Groq registries;
 /// no live provider discovery or account credentials are needed to load this file.
