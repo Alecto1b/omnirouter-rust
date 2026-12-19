@@ -3,6 +3,7 @@
 //! schedule, IP and other request policies are checked separately by the caller.
 
 mod accounts;
+pub use accounts::Recovery;
 mod crypto;
 mod fallback;
 mod policy;

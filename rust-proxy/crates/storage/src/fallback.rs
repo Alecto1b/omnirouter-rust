@@ -4,6 +4,58 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 impl Db {
+    pub async fn combo_policy(&self, id: &str) -> Result<(bool, Option<Vec<String>>), DbError> {
+        let id = id.to_owned();
+        self.read(move |c| {
+            let (scope, rules): (String, Option<String>) = c.query_row(
+                "SELECT catalog_scope, allowed_combos FROM api_keys WHERE id=?1 AND is_active=1 AND is_banned=0 AND revoked_at IS NULL",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let allowed = match rules.as_deref() {
+                None | Some("null") => None,
+                Some(raw) => Some(serde_json::from_str(raw).map_err(|_| invalid("api_keys", "invalid combo policy"))?),
+            };
+            Ok((matches!(scope.as_str(), "all" | "combos"), allowed))
+        }).await
+    }
+
+    pub async fn routing_combos(&self) -> Result<Vec<(String, Value)>, DbError> {
+        self.read(|c| {
+            let mut query = c.prepare_cached(
+                "SELECT name, data FROM combos ORDER BY sort_order,created_at,id",
+            )?;
+            let mut rows = query.query([])?;
+            let mut combos = Vec::new();
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(0)?;
+                if !safe_model(&name) {
+                    continue;
+                }
+                let raw: String = row.get(1)?;
+                let mut data: Value = serde_json::from_str(&raw)
+                    .map_err(|_| invalid("combos", "invalid combo data"))?;
+                if let Some(obj) = data.as_object_mut() {
+                    obj.retain(|field, _| {
+                        matches!(
+                            field.as_str(),
+                            "isActive"
+                                | "isHidden"
+                                | "enabled"
+                                | "disabled"
+                                | "strategy"
+                                | "models"
+                                | "context_length"
+                        )
+                    });
+                }
+                combos.push((name, data));
+            }
+            Ok(combos)
+        })
+        .await
+    }
+
     /// Node domain/fallbackPolicy.ts persists an explicit, per-model sorted chain;
     /// a missing chain is never permission to try a different provider.
     pub async fn fallback_chain(&self, model: &str) -> Result<Vec<ProviderKind>, DbError> {

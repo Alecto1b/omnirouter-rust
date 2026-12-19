@@ -20,6 +20,7 @@ pub(crate) struct Dispatch {
     refresh: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     decks: Decks,
     model_locks: ModelLocks,
+    breakers: crate::breaker::Breakers,
 }
 impl Dispatch {
     fn refresh_lock(&self, id: &str) -> Result<Arc<AsyncMutex<()>>, AppError> {
@@ -38,6 +39,7 @@ struct Route {
     kind: ProviderKind,
     upstream_model: String,
     connection_ids: Vec<String>,
+    protected: bool,
     policy: RoutingPolicy,
     cooldown: Cooldown,
 }
@@ -131,6 +133,7 @@ async fn resolve(
         kind,
         upstream_model: e.raw,
         connection_ids: ids.into_iter().map(|(id, _)| id).collect(),
+        protected: false,
         policy: e.policy,
         cooldown: e.cooldown,
     })
@@ -218,6 +221,17 @@ fn is_limit(result: &Result<ProviderResponse, AppError>) -> bool {
     )
 }
 
+fn exhausted(result: &Result<ProviderResponse, AppError>) -> bool {
+    matches!(
+        result,
+        Err(AppError::Upstream(UpstreamError::Http {
+            status: 402 | 403 | 429,
+            class: omniroute_core::error::UpstreamClass::Quota,
+            ..
+        }))
+    )
+}
+
 async fn across_accounts(
     runtime: &Runtime,
     headers: &HeaderMap,
@@ -257,18 +271,38 @@ async fn across_accounts(
             0
         };
         let id = remaining.remove(index);
-        let Some(connection) = runtime.app.db.connection(route.kind, &id).await? else {
+        let Some((connection, recovery)) =
+            runtime.app.db.dispatch_connection(route.kind, &id).await?
+        else {
             if let Some(Selection::Affinity { key, .. }) = &selection {
                 runtime.app.db.evict_affinity(key, &id).await?;
             }
             continue;
         };
+        let ticket =
+            match runtime
+                .dispatch
+                .breakers
+                .acquire(route.kind, &id, route.cooldown.breaker)
+            {
+                Ok(ticket) => ticket,
+                Err(e @ AppError::Upstream(_)) => {
+                    if matches!(last, Err(AppError::NoAvailableAccount(_))) {
+                        last = Err(e);
+                    }
+                    fallback = true;
+                    all_limited = false;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
         let grant = Grant {
             connection,
             upstream_model: route.upstream_model.clone(),
         };
         let started = std::time::Instant::now();
         let result = attempt(runtime, headers, key, request, grant).await;
+        let result = observe(runtime, ticket, recovery, result).await;
         let history = usage::Attempt {
             db: runtime.app.db.clone(),
             provider: route.kind,
@@ -320,6 +354,9 @@ async fn across_accounts(
             }
             _ => {}
         }
+        if route.protected && !exhausted(&result) {
+            return result;
+        }
         last = result;
     }
     if all_limited
@@ -336,6 +373,59 @@ async fn across_accounts(
     last
 }
 
+async fn recover(db: &omniroute_storage::Db, recovery: Option<omniroute_storage::Recovery>) {
+    if let Some(state) = recovery
+        && db.recover(state).await.is_err()
+    {
+        tracing::warn!("could not clear recovered account state");
+    }
+}
+
+async fn observe(
+    runtime: &Runtime,
+    ticket: crate::breaker::Ticket,
+    recovery: Option<omniroute_storage::Recovery>,
+    result: Result<ProviderResponse, AppError>,
+) -> Result<ProviderResponse, AppError> {
+    match result {
+        Ok(ProviderResponse::Stream(mut stream)) => {
+            let dispatch = runtime.dispatch.clone();
+            let db = runtime.app.db.clone();
+            Ok(ProviderResponse::Stream(Box::pin(async_stream::stream! {
+                let mut finished = false;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(chunk) => {
+                            finished |= chunk.choices.iter().any(|c| c.finish_reason.is_some());
+                            yield Ok(chunk);
+                        }
+                        Err(e) => {
+                            dispatch.breakers.settle(ticket,Some(&e));
+                            yield Err(e);
+                            return;
+                        }
+                    }
+                }
+                if finished {
+                    dispatch.breakers.settle(ticket,None);
+                    recover(&db,recovery).await;
+                }
+            })))
+        }
+        Ok(response) => {
+            runtime.dispatch.breakers.settle(ticket, None);
+            recover(&runtime.app.db, recovery).await;
+            Ok(response)
+        }
+        Err(error) => {
+            if let AppError::Upstream(e) = &error {
+                runtime.dispatch.breakers.settle(ticket, Some(e));
+            }
+            Err(error)
+        }
+    }
+}
+
 pub(super) async fn run(
     runtime: &Runtime,
     headers: &HeaderMap,
@@ -346,6 +436,42 @@ pub(super) async fn run(
     if let Some(a) = &runtime.admission {
         let grant = a.authorize(headers, uri, request).await?;
         return attempt(runtime, headers, key, request, grant).await;
+    }
+    if (!request.model.contains('/') || request.model.starts_with("combo/"))
+        && let Some(targets) = catalog::targets(runtime, key, &request.model).await?
+    {
+        let mut alternate = request.clone();
+        let mut last = AppError::ModelNotFound(request.model.clone());
+        for target in targets {
+            let fresh = auth::client(runtime, headers, "chat").await?;
+            if fresh.as_ref().map(|p| &p.id) != key.map(|p| &p.id) {
+                return Err(AppError::Unauthorized);
+            }
+            alternate.model = target.model;
+            let result = match resolve(runtime, fresh.as_ref(), &alternate).await {
+                Ok(mut route) => {
+                    if !target.connections.is_empty() {
+                        route
+                            .connection_ids
+                            .retain(|id| target.connections.contains(id));
+                    }
+                    route.protected = target.protected;
+                    across_accounts(runtime, headers, uri, fresh.as_ref(), &alternate, route).await
+                }
+                Err(e) => Err(e),
+            };
+            if target.protected && !exhausted(&result) {
+                return result;
+            }
+            match result {
+                Err(e @ (AppError::NoAvailableAccount(_) | AppError::ModelNotFound(_))) => last = e,
+                Err(AppError::Upstream(e)) if matches!(e.client_status().as_u16(),401..=404|408|429|500..=599) => {
+                    last = e.into()
+                }
+                other => return other,
+            }
+        }
+        return Err(last);
     }
     let (base_kind, raw, result) = match resolve(runtime, key, request).await {
         Ok(route) => {
@@ -472,7 +598,9 @@ async fn attempt(
     } else {
         grant.connection
     };
-    let result = executor.execute(&connection, &upstream, request).await;
+    let result = executor
+        .execute_with_headers(&connection, &upstream, request, headers)
+        .await;
     let unauthorized = matches!(&result, Err(UpstreamError::Http { status: 401, .. }));
     if !(may_refresh && connection.refresh_token.is_some() && unauthorized) {
         return Ok(result?);
@@ -495,5 +623,7 @@ async fn attempt(
     if !eligible {
         return Err(AppError::Forbidden);
     }
-    Ok(executor.execute(&fresh, &upstream, request).await?)
+    Ok(executor
+        .execute_with_headers(&fresh, &upstream, request, headers)
+        .await?)
 }

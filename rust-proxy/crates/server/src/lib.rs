@@ -1,4 +1,5 @@
 mod auth;
+mod breaker;
 mod catalog;
 pub mod chat;
 pub mod error;

@@ -28,34 +28,66 @@ fn decrypt(cipher: Option<&FieldCipher>, value: Option<String>) -> Result<Option
         })
         .transpose()
 }
+pub struct Recovery {
+    id: String,
+    status: Option<String>,
+    error_at: Option<String>,
+    until: Option<String>,
+    updated: Option<String>,
+}
+
 impl Db {
+    pub async fn dispatch_connection(
+        &self,
+        kind: ProviderKind,
+        id: &str,
+    ) -> Result<Option<(ProviderConnection, Option<Recovery>)>, DbError> {
+        Ok(self
+            .load_connections(kind, Some(id.to_owned()))
+            .await?
+            .pop())
+    }
+
+    pub async fn recover(&self, state: Recovery) -> Result<bool, DbError> {
+        self.read(move |c| {
+            Ok(c.execute("UPDATE provider_connections SET test_status='active',last_error=NULL,last_error_at=NULL,
+                last_error_source=NULL,last_error_type=NULL,error_code=NULL,rate_limited_until=NULL,backoff_level=0,updated_at=?1
+                WHERE id=?2 AND is_active=1 AND test_status IS ?3 AND last_error_at IS ?4 AND rate_limited_until IS ?5 AND updated_at IS ?6",
+                params![Utc::now().to_rfc3339(),state.id,state.status,state.error_at,state.until,state.updated])? == 1)
+        }).await
+    }
+
     /// Read a single provider's currently eligible native accounts. Bad cooldowns are
     /// never treated as expired. No cross-provider credentials or suspended accounts.
     pub async fn active_connections(
         &self,
         kind: ProviderKind,
     ) -> Result<Vec<ProviderConnection>, DbError> {
-        self.load_connections(kind, None).await
+        Ok(self
+            .load_connections(kind, None)
+            .await?
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect())
     }
     pub async fn connection(
         &self,
         kind: ProviderKind,
         id: &str,
     ) -> Result<Option<ProviderConnection>, DbError> {
-        Ok(self
-            .load_connections(kind, Some(id.to_owned()))
-            .await?
-            .pop())
+        Ok(self.dispatch_connection(kind, id).await?.map(|(c, _)| c))
     }
     async fn load_connections(
         &self,
         kind: ProviderKind,
         id: Option<String>,
-    ) -> Result<Vec<ProviderConnection>, DbError> {
+    ) -> Result<Vec<(ProviderConnection, Option<Recovery>)>, DbError> {
         let cipher = self.cipher.clone();
         self.read(move |c|{
             let mut q=c.prepare_cached("SELECT id,auth_type,priority,access_token,refresh_token,expires_at,
-                project_id,provider_specific_data,rate_limited_until,backoff_level,last_used_at,api_key
+                project_id,provider_specific_data,rate_limited_until,backoff_level,last_used_at,api_key,
+                test_status,last_error_at,updated_at,(COALESCE(test_status,'') NOT IN ('','active') OR rate_limited_until IS NOT NULL
+                OR last_error IS NOT NULL OR last_error_source IS NOT NULL OR last_error_type IS NOT NULL OR error_code IS NOT NULL)
                 FROM provider_connections WHERE provider=?1 AND is_active=1 AND (?2 IS NULL OR id=?2)
                 AND lower(trim(COALESCE(test_status,''))) NOT IN ('banned','expired','credits_exhausted')
                 AND (provider<>'groq' OR (auth_type='apikey' AND api_key IS NOT NULL AND length(api_key)>0))
@@ -72,10 +104,11 @@ impl Db {
                     Some("apikey") | Some("api_key") => r.get::<_,Option<String>>(11)?,
                     _=>r.get(3)?,
                 };
-                result.push(ProviderConnection{id:r.get(0)?,provider:kind,auth_type,name:None,priority:r.get::<_,Option<i64>>(2)?.unwrap_or_default(),is_active:true,
+                let recovery = if r.get::<_,bool>(15)? {Some(Recovery {id:r.get(0)?,status:r.get(12)?,error_at:r.get(13)?,until:r.get(8)?,updated:r.get(14)?})} else {None};
+                result.push((ProviderConnection{id:r.get(0)?,provider:kind,auth_type,name:None,priority:r.get::<_,Option<i64>>(2)?.unwrap_or_default(),is_active:true,
                     access_token:decrypt(cipher.as_deref(),token)?,refresh_token:if kind==ProviderKind::Groq{None}else{decrypt(cipher.as_deref(),r.get(4)?)?},expires_at:date(r.get(5)?)?,
                     project_id:r.get(6)?,provider_specific_data:data,rate_limited_until:date(r.get(8)?)?,backoff_level:r.get::<_,Option<i64>>(9)?.unwrap_or_default(),
-                    last_used_at:date(r.get(10)?)?});
+                    last_used_at:date(r.get(10)?)?}, recovery));
             } Ok(result)
         }).await
     }

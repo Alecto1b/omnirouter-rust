@@ -328,6 +328,48 @@ async fn cloud_code_throttles_a_model_and_persists_only_exhausted_families() {
     }
 }
 
+#[tokio::test]
+async fn recovered_account_clears_stale_errors_and_backoff() {
+    let f = Fixture::node(false);
+    f.sql("UPDATE provider_connections SET test_status='unavailable',last_error='old',last_error_at='2000',last_error_source='oauth',last_error_type='auth',error_code='401',rate_limited_until='2000-01-01T00:00:00Z',backoff_level=4 WHERE id='cx-1'");
+    let app = router(f.state(vec![Behavior::new(ProviderKind::Codex, None)]));
+    assert_eq!(
+        call_json(
+            &app,
+            "/v1/chat/completions",
+            "POST",
+            "fixture-local-caller",
+            body("cx/safe-synced")
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert!(rusqlite::Connection::open(&f.path).unwrap().query_row("SELECT test_status='active' AND last_error IS NULL AND last_error_at IS NULL AND last_error_source IS NULL AND last_error_type IS NULL AND error_code IS NULL AND rate_limited_until IS NULL AND backoff_level=0 FROM provider_connections WHERE id='cx-1'",[], |row| row.get::<_,bool>(0)).unwrap());
+}
+
+#[tokio::test]
+async fn repeated_server_failure_opens_only_the_failed_connection() {
+    let f = Fixture::node(false);
+    f.sql(r#"INSERT INTO key_value VALUES('settings','resilienceSettings','{"providerBreaker":{"oauth":{"failureThreshold":1,"resetTimeoutMs":60000}}}')"#);
+    let exec = Behavior::new(ProviderKind::Codex, Some(500));
+    let app = router(f.state(vec![exec.clone()]));
+    let call = || {
+        call_json(
+            &app,
+            "/v1/chat/completions",
+            "POST",
+            "fixture-local-caller",
+            body("cx/safe-synced"),
+        )
+    };
+    assert!(call().await.0.is_server_error());
+    assert_eq!(call().await.0, StatusCode::SERVICE_UNAVAILABLE);
+    f.sql(r#"INSERT INTO provider_connections(id,provider,auth_type,access_token,priority,updated_at,created_at) VALUES('cx-2','codex','oauth','synthetic',2,'2031','2030'); INSERT INTO key_value VALUES('syncedAvailableModels','codex:cx-2','["safe-synced"]')"#);
+    assert!(call().await.0.is_server_error());
+    assert_eq!(*exec.calls.lock().unwrap(), ["cx-1", "cx-2"]);
+}
+
 struct FirstAccountLimited(Mutex<Vec<String>>);
 #[async_trait]
 impl ProviderExecutor for FirstAccountLimited {
@@ -388,6 +430,69 @@ async fn fill_first_preserves_account_order_and_rechecks_eligibility() {
     }
     f.sql(r#"UPDATE key_value SET value='["other"]' WHERE key='codex:cx-2'"#);
     assert_eq!(call().await.0, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn combo_pins_limit_selection_and_cannot_broaden_key_access() {
+    let f = paired_accounts();
+    f.sql(r#"INSERT INTO combos VALUES ('pin','pinned','{"models":[{"model":"cx/safe-synced","connectionId":"cx-2"}]}',2,'2030','2030'),
+        ('allow','allowed','{"models":[{"model":"cx/safe-synced","allowedConnectionIds":["cx-2"]}]}',3,'2030','2030')"#);
+    let exec = Behavior::new(ProviderKind::Codex, None);
+    let app = router(f.state(vec![exec.clone()]));
+    for name in ["pinned", "allowed"] {
+        assert_eq!(
+            call_json(
+                &app,
+                "/v1/chat/completions",
+                "POST",
+                "fixture-local-caller",
+                body(name)
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+    f.sql(r#"UPDATE api_keys SET allowed_connections='["cx-1"]' WHERE id='any'"#);
+    assert!(
+        !call_json(
+            &app,
+            "/v1/chat/completions",
+            "POST",
+            "fixture-local-caller",
+            body("pinned")
+        )
+        .await
+        .0
+        .is_success()
+    );
+    assert_eq!(*exec.calls.lock().unwrap(), ["cx-2", "cx-2"]);
+}
+
+#[tokio::test]
+async fn protected_combo_step_stops_on_transient_errors_and_advances_on_quota() {
+    for (code, expected) in [(500, 500), (429, 429), (402, 200)] {
+        let f = Fixture::node(false);
+        f.sql(r#"INSERT INTO provider_connections(id,provider,auth_type,access_token,created_at,updated_at)
+            VALUES('kr-1','kiro','oauth','synthetic','2030','2030');
+            INSERT INTO key_value VALUES('modelAliases','second','"kr/fixture-sonnet"');
+            INSERT INTO combos VALUES ('guard','guarded','{"strategy":"priority","models":[{"model":"cx/safe-synced","fallbackOnlyOnQuotaExhaustion":true},"second"]}',2,'2030','2030')"#);
+        let main = Behavior::new(ProviderKind::Codex, Some(code));
+        let backup = Behavior::new(ProviderKind::Kiro, None);
+        let app = router(f.state(vec![main.clone(), backup.clone()]));
+        let status = call_json(
+            &app,
+            "/v1/chat/completions",
+            "POST",
+            "fixture-local-caller",
+            body("guarded"),
+        )
+        .await
+        .0;
+        assert_eq!(status.as_u16(), expected);
+        assert_eq!(*main.calls.lock().unwrap(), ["cx-1"]);
+        assert_eq!(backup.calls.lock().unwrap().len(), usize::from(code == 402));
+    }
 }
 
 fn paired_accounts() -> Fixture {

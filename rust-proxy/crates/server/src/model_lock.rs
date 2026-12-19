@@ -13,6 +13,7 @@ pub(crate) struct Cooldown {
     pub base: Duration,
     pub max: Duration,
     pub steps: u32,
+    pub breaker: crate::breaker::Profile,
 }
 
 impl Cooldown {
@@ -21,6 +22,10 @@ impl Cooldown {
         let options = settings
             .get("resilienceSettings")
             .and_then(|s| s.get("connectionCooldown"))
+            .and_then(|v| v.get(group));
+        let breaker = settings
+            .get("resilienceSettings")
+            .and_then(|s| s.get("providerBreaker"))
             .and_then(|v| v.get(group));
         let model = settings.get("modelLockout");
         let number = |source: Option<&Value>, name: &str, default| {
@@ -32,6 +37,14 @@ impl Cooldown {
         let base = number(options, "baseCooldownMs", if oauth { 5000 } else { 3000 });
         let min = number(model, "baseCooldownMs", 120_000).clamp(5000, 600_000);
         Self {
+            breaker: crate::breaker::Profile {
+                threshold: number(breaker, "failureThreshold", if oauth { 8 } else { 12 })
+                    .clamp(1, 1000) as u32,
+                reset: Duration::from_millis(
+                    number(breaker, "resetTimeoutMs", if oauth { 60000 } else { 30000 })
+                        .clamp(1000, 600000),
+                ),
+            },
             base: Duration::from_millis(base),
             max: Duration::from_millis(
                 number(model, "maxCooldownMs", 1_800_000).clamp(min, 3_600_000),

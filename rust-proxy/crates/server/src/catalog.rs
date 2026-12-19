@@ -14,6 +14,10 @@ use std::{
     sync::LazyLock,
 };
 
+#[path = "combo.rs"]
+mod combo;
+pub(crate) use combo::targets;
+
 /// Snapshot of the declared chat IDs in the co-located native and Groq registries;
 /// no live provider discovery or account credentials are needed to load this file.
 static NATIVE: LazyLock<BTreeMap<String, Vec<Value>>> = LazyLock::new(|| {
@@ -40,6 +44,29 @@ fn alias(provider: &str) -> &str {
         x => x,
     }
 }
+fn canonical_provider(prefix: &str) -> &str {
+    match prefix {
+        "kr" => "kiro",
+        "cx" => "codex",
+        other => other,
+    }
+}
+
+fn bare_codex(raw: &str) -> bool {
+    NATIVE["codex"].iter().any(|m| m["id"] == raw)
+        && ["gpt-6-astra", "gpt-6.1-sol", "gpt-5.6-", "gpt-5.5"]
+            .iter()
+            .any(|base| raw.starts_with(base))
+}
+
+fn retired_codex(raw: &str) -> bool {
+    let id = raw.to_ascii_lowercase();
+    matches!(id.as_str(), "codex-auto-review" | "gpt-5.3-codex-spark")
+        || id
+            .strip_prefix("gpt-5.4")
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(['-', '_', '.']))
+}
+
 fn rules(value: Option<&Value>) -> Result<Vec<String>, AppError> {
     match value {
         None | Some(Value::Null) => Ok(vec![]),
@@ -94,6 +121,16 @@ pub(crate) async fn entries(
                 .map(move |row| (provider.clone(), None, row.clone(), false))
         })
         .collect();
+    for target in combo::aliases(runtime).await?.into_values() {
+        if let Some((provider, raw)) = target.split_once('/')
+            && candidate(raw)
+            && !sources
+                .iter()
+                .any(|(p, _, v, _)| p == provider && v["id"] == raw)
+        {
+            sources.push((provider.into(), None, json!({"id":raw}), true));
+        }
+    }
     let mut hidden = BTreeSet::new();
     let mut inventories: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     for ns in [
@@ -110,6 +147,7 @@ pub(crate) async fn entries(
             } else {
                 (k.as_str(), None)
             };
+            let owner = canonical_provider(owner);
             let models: Vec<Value> = serde_json::from_str(&raw).map_err(|_| AppError::NotReady)?;
             for v in models {
                 let id = v.get("id").and_then(Value::as_str).or_else(|| {
@@ -122,21 +160,28 @@ pub(crate) async fn entries(
                 let Some(id) = id.filter(|x| safe_model(x)) else {
                     continue;
                 };
+                let excluded = v.get("isHidden") == Some(&Value::Bool(true))
+                    || v["isActive"] == false
+                    || v["disabled"] == true
+                    || v["enabled"] == false
+                    || v["visibility"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("hide"))
+                    || v["supportedInApi"] == false
+                    || v.pointer("/hiddenModalities/chat") == Some(&Value::Bool(true));
                 if let Some(c) = &connection {
                     let inventory = inventories
                         .entry((owner.to_string(), c.clone()))
                         .or_default();
-                    if candidate(id) {
-                        inventory.insert(id.to_string());
+                    if excluded || !candidate(id) {
+                        continue;
                     }
-                }
-                if !candidate(id) {
+                    inventory.insert(id.to_string());
+                } else if !candidate(id) {
                     continue;
-                }
-                if v.get("isHidden") == Some(&Value::Bool(true))
-                    || v.pointer("/hiddenModalities/chat") == Some(&Value::Bool(true))
-                {
+                } else if excluded {
                     hidden.insert((owner.to_owned(), id.to_owned()));
+                    continue;
                 }
                 if ns != "modelCompatOverrides" {
                     sources.push((
@@ -152,7 +197,11 @@ pub(crate) async fn entries(
     let mut result: BTreeMap<String, Entry> = BTreeMap::new();
     for (provider, scope, v, custom) in sources {
         let raw = v["id"].as_str().unwrap_or("");
-        if !safe_model(raw) || hidden.contains(&(provider.clone(), raw.into())) {
+        if !safe_model(raw)
+            || hidden.contains(&(provider.clone(), raw.into()))
+            || (provider == "codex"
+                && (retired_codex(raw) || hidden.contains(&("openai".into(), raw.into()))))
+        {
             continue;
         }
         if hide_paid && v.get("isFree") != Some(&Value::Bool(true)) {
@@ -313,15 +362,16 @@ pub(crate) async fn get(
         .unwrap_or(&default)
         .as_str();
     let mut data = BTreeMap::new();
+    let available = entries(&state, k.as_ref(), true, None).await?;
+    combo::list(&state, k.as_ref(), &available, &mut data).await?;
     if k.as_ref().is_none_or(|k| k.catalog_models) {
-        for e in entries(
-            &state,
-            k.as_ref(),
-            params.get("configuredOnly").is_some_and(|v| v == "true"),
-            None,
-        )
-        .await?
-        {
+        for e in available {
+            if mode == "dual" && e.owner == "codex" && bare_codex(&e.raw) {
+                let mut bare = e.metadata.clone();
+                bare["id"] = e.raw.clone().into();
+                bare["parent"] = e.canonical.clone().into();
+                data.entry(e.raw.clone()).or_insert(bare);
+            }
             if mode != "canonical" || e.id == e.canonical {
                 data.insert(e.id.clone(), e.metadata.clone());
             }
