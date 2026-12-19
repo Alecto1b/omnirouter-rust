@@ -20,6 +20,7 @@ pub(crate) struct Dispatch {
     refresh: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     decks: Decks,
     pub(crate) combo_decks: Decks<String>,
+    pub(crate) rotations: catalog::Rotations,
     model_locks: ModelLocks,
     breakers: crate::breaker::Breakers,
 }
@@ -467,6 +468,11 @@ pub(super) async fn run(
                 }
                 Err(e) => Err(e),
             };
+            if result.is_ok()
+                && let Some(served) = target.rotation
+            {
+                runtime.dispatch.rotations.success(served);
+            }
             if target.protected && !exhausted(&result) {
                 return result;
             }

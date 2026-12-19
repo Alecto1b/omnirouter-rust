@@ -16,7 +16,7 @@ use std::{
 
 #[path = "combo.rs"]
 mod combo;
-pub(crate) use combo::targets;
+pub(crate) use combo::{Rotations, targets};
 
 /// Snapshot of the declared chat IDs in the co-located native and Groq registries;
 /// no live provider discovery or account credentials are needed to load this file.
@@ -95,6 +95,17 @@ pub(crate) async fn entries(
     configured: bool,
     requested: Option<&str>,
 ) -> Result<Vec<Entry>, AppError> {
+    let settings = runtime.app.db.catalog_settings().await?;
+    entries_with_settings(runtime, key, configured, requested, &settings).await
+}
+
+async fn entries_with_settings(
+    runtime: &Runtime,
+    key: Option<&KeyPolicy>,
+    configured: bool,
+    requested: Option<&str>,
+    settings: &BTreeMap<String, Value>,
+) -> Result<Vec<Entry>, AppError> {
     let candidate = |raw: &str| {
         requested.is_none_or(|model| {
             model == raw
@@ -104,7 +115,6 @@ pub(crate) async fn entries(
         })
     };
     let db = &runtime.app.db;
-    let settings = db.catalog_settings().await?;
     let blocked = rules(settings.get("blockedProviders"))?;
     let allowed_visibility = rules(settings.get("modelVisibilityAllowlist"))?;
     let denied_visibility = rules(settings.get("modelVisibilityDenylist"))?;
@@ -270,7 +280,7 @@ pub(crate) async fn entries(
             continue;
         }
         let policy = if requested.is_some() {
-            crate::selection::RoutingPolicy::from_settings(&settings, &provider)
+            crate::selection::RoutingPolicy::from_settings(settings, &provider)
         } else {
             Default::default()
         };
@@ -323,7 +333,7 @@ pub(crate) async fn entries(
                 connection_ids: usable,
                 policy,
                 quota_until,
-                cooldown: crate::model_lock::Cooldown::read(&settings, oauth_pool),
+                cooldown: crate::model_lock::Cooldown::read(settings, oauth_pool),
                 metadata: meta,
             },
         );

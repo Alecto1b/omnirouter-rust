@@ -76,6 +76,14 @@ impl Db {
                 let mut data: Value = serde_json::from_str(&raw)
                     .map_err(|_| invalid("combos", "invalid combo data"))?;
                 if let Some(obj) = data.as_object_mut() {
+                    if let Some(config) = obj.get_mut("config").and_then(Value::as_object_mut) {
+                        config.retain(|field, _| {
+                            matches!(
+                                field.as_str(),
+                                "stickyRoundRobinLimit" | "stickyWeightedLimit" | "compositeTiers"
+                            )
+                        });
+                    }
                     obj.retain(|field, _| {
                         matches!(
                             field.as_str(),
@@ -84,6 +92,7 @@ impl Db {
                                 | "enabled"
                                 | "disabled"
                                 | "strategy"
+                                | "config"
                                 | "models"
                                 | "context_length"
                         )

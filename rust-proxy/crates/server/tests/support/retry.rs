@@ -520,6 +520,94 @@ async fn combo_status(app: &Router, name: &str) -> u16 {
     .as_u16()
 }
 
+async fn combo_picks(app: &Router, name: &str, first: &Behavior, count: usize) -> String {
+    let mut picks = String::new();
+    for _ in 0..count {
+        let before = first.calls.lock().unwrap().len();
+        assert_eq!(combo_status(app, name).await, 200, "{name}");
+        picks.push(if first.calls.lock().unwrap().len() > before {
+            'A'
+        } else {
+            'B'
+        });
+    }
+    picks
+}
+
+#[tokio::test]
+async fn round_robin_batches_follow_settings_without_sharing_combo_counters() {
+    let (f, first, _, app) = two_provider_combos(
+        r#"INSERT INTO combos VALUES ('r','rr','{"strategy":"round-robin","models":["cx/safe-synced","second"]}',2,'2030','2030'),
+        ('s','single','{"strategy":"round-robin","config":{"stickyRoundRobinLimit":1},"models":["cx/safe-synced","second"]}',3,'2030','2030');
+        INSERT INTO key_value VALUES ('settings','stickyRoundRobinLimit','4'), ('settings','comboStickyRoundRobinLimit','"2.9"')"#,
+    );
+    assert_eq!(combo_picks(&app, "rr", &first, 3).await, "AAB");
+    assert_eq!(combo_picks(&app, "combo/single", &first, 4).await, "ABAB");
+    assert_eq!(combo_picks(&app, "combo/rr", &first, 3).await, "BAA");
+    f.sql("DELETE FROM key_value WHERE key='comboStickyRoundRobinLimit'");
+    assert_eq!(combo_picks(&app, "rr", &first, 5).await, "BBBBA");
+}
+
+#[tokio::test]
+async fn rotation_counts_the_serving_fallback_and_not_failed_attempts() {
+    for (strategy, limit, calls) in [
+        ("round-robin", 1, 2),
+        ("round-robin", 2, 1),
+        ("weighted", 2, 1),
+    ] {
+        let (f, _, second, _) = two_provider_combos(&format!(
+            r#"INSERT INTO combos VALUES ('r','rotate','{{"strategy":"{strategy}","config":{{"stickyRoundRobinLimit":{limit},"stickyWeightedLimit":{limit}}},"models":[{{"model":"cx/safe-synced","weight":100}},"second"]}}',2,'2030','2030')"#
+        ));
+        let first = Behavior::new(ProviderKind::Codex, Some(500));
+        let app = router(f.state(vec![first.clone(), second.clone()]));
+        for _ in 0..2 {
+            assert_eq!(combo_status(&app, "rotate").await, 200, "{strategy}");
+        }
+        assert_eq!(
+            first.calls.lock().unwrap().len(),
+            calls,
+            "{strategy} {limit}"
+        );
+        assert_eq!(second.calls.lock().unwrap().len(), 2);
+        assert_eq!(combo_status(&app, "rotate").await, 200);
+        assert_eq!(first.calls.lock().unwrap().len(), calls + 1);
+    }
+}
+
+#[tokio::test]
+async fn weighted_picks_eligible_top_level_groups_and_keeps_nested_order() {
+    let (f, first, _, app) = two_provider_combos(
+        r#"INSERT INTO combos VALUES ('i','inside','{"models":["second",{"model":"cx/safe-synced","weight":100}]}',2,'2030','2030'),
+        ('w','weighted','{"strategy":"weighted","config":{"stickyWeightedLimit":3},"models":[{"model":"cx/safe-synced","weight":-4},{"kind":"combo-ref","comboName":"inside","weight":"2.5"}]}',3,'2030','2030')"#,
+    );
+    assert_eq!(combo_picks(&app, "weighted", &first, 1).await, "B");
+    f.sql(r#"UPDATE combos SET data=json_set(data,'$.models[0].weight',10,'$.models[1].weight',0) WHERE name='weighted'"#);
+    assert_eq!(combo_picks(&app, "weighted", &first, 3).await, "BBA");
+    f.sql(r#"UPDATE combos SET data=json_set(data,'$.models[0].allowedConnectionIds',json('["missing"]')) WHERE name='weighted'"#);
+    assert_eq!(combo_picks(&app, "weighted", &first, 1).await, "B");
+}
+
+#[tokio::test]
+async fn disabling_weighted_stickiness_drops_the_old_pin_before_reenabling() {
+    let (f, first, _, app) = two_provider_combos(
+        r#"INSERT INTO combos VALUES ('w','weights','{"strategy":"weighted","models":[{"model":"cx/safe-synced","weight":5},{"model":"second"}]}',2,'2030','2030');
+        INSERT INTO key_value VALUES ('settings','comboDefaults','{"stickyWeightedLimit":4}')"#,
+    );
+    assert_eq!(combo_picks(&app, "weights", &first, 1).await, "A");
+    f.sql(r#"UPDATE combos SET data=json_set(data,'$.config.stickyWeightedLimit',1,'$.models[0].weight',0,'$.models[1].weight',5) WHERE name='weights'"#);
+    assert_eq!(combo_picks(&app, "weights", &first, 1).await, "B");
+    f.sql(r#"UPDATE combos SET data=json_remove(data,'$.config') WHERE name='weights'"#);
+    assert_eq!(combo_picks(&app, "weights", &first, 1).await, "B");
+}
+
+#[tokio::test]
+async fn composite_tiers_follow_default_and_fallback_before_declared_order() {
+    let (_f, first, _, app) = two_provider_combos(
+        r#"INSERT INTO combos VALUES ('t','tiers','{"strategy":"round-robin","config":{"stickyRoundRobinLimit":1,"compositeTiers":{"defaultTier":"high","tiers":{"low":{"stepId":"a","fallbackTier":"high"},"high":{"stepId":"b","fallbackTier":"low"}}}},"models":[{"id":"a","model":"cx/safe-synced"},{"id":"b","model":"second"}]}',2,'2030','2030')"#,
+    );
+    assert_eq!(combo_picks(&app, "tiers", &first, 4).await, "BABA");
+}
+
 #[tokio::test]
 async fn strict_random_combo_alternates_targets_and_unknown_strategy_is_priority() {
     let (_f, first, second, app) = two_provider_combos(
@@ -568,7 +656,7 @@ async fn only_priority_honors_quota_only_steps_and_nested_strategies_flatten() {
     let (_f, first, second, app) = two_provider_combos(
         r#"INSERT INTO combos VALUES ('inner','inner','{"strategy":"weighted","models":["second"]}',2,'2030','2030'),
         ('outer','outer','{"models":[{"kind":"combo-ref","comboName":"inner"},"cx/safe-synced"]}',3,'2030','2030'),
-        ('w','weighted-root','{"strategy":"weighted","models":["second"]}',4,'2030','2030'),
+        ('w','pipeline-root','{"strategy":"pipeline","models":["second"]}',4,'2030','2030'),
         ('d0','d0','{"models":[{"kind":"combo-ref","comboName":"d1"}]}',5,'2030','2030'),
         ('d1','d1','{"models":[{"kind":"combo-ref","comboName":"d2"}]}',6,'2030','2030'),
         ('d2','d2','{"models":[{"kind":"combo-ref","comboName":"d3"}]}',7,'2030','2030'),
@@ -580,7 +668,7 @@ async fn only_priority_honors_quota_only_steps_and_nested_strategies_flatten() {
     assert_eq!(combo_status(&app, "outer").await, 200);
     assert_eq!(second.calls.lock().unwrap().len(), 1);
     assert!(first.calls.lock().unwrap().is_empty());
-    assert_ne!(combo_status(&app, "weighted-root").await, 200);
+    assert_ne!(combo_status(&app, "pipeline-root").await, 200);
     assert_eq!(combo_status(&app, "d0").await, 200);
     assert_eq!(second.calls.lock().unwrap().len(), 2);
     assert_ne!(combo_status(&app, "too-deep").await, 200);

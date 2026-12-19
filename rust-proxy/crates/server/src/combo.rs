@@ -1,7 +1,11 @@
 use super::{
     AppError, BTreeMap, BTreeSet, Entry, KeyPolicy, Runtime, Value, bare_codex, canonical_provider,
-    entries, json, metadata, safe_model, wildcard,
+    entries_with_settings, json, metadata, safe_model, wildcard,
 };
+
+#[path = "combo_rotation.rs"]
+mod rotation;
+pub(crate) use rotation::Rotations;
 
 struct Alias {
     order: usize,
@@ -77,6 +81,8 @@ pub(crate) struct Target {
     pub model: String,
     pub connections: Vec<String>,
     pub protected: bool,
+    group: usize,
+    pub rotation: Option<rotation::Served>,
 }
 
 const MAX_DEPTH: usize = 3;
@@ -87,6 +93,8 @@ enum Order {
     FillFirst,
     Random,
     StrictRandom,
+    Weighted,
+    RoundRobin,
 }
 
 /// Mirrors routingStrategies.ts normalizeRoutingStrategy: unknown names mean priority,
@@ -100,11 +108,12 @@ fn order(combo: &Value) -> Option<Order> {
         "fill-first" => Some(Order::FillFirst),
         "random" => Some(Order::Random),
         "strict-random" => Some(Order::StrictRandom),
-        "weighted" | "round-robin" | "context-relay" | "p2c" | "least-used" | "usage"
-        | "cost-optimized" | "reset-aware" | "reset-window" | "weekly-reset"
-        | "reset-window-order" | "headroom" | "quota-weighted" | "auto" | "lkgp"
-        | "context-optimized" | "context" | "cache-optimized" | "fusion" | "pipeline"
-        | "quota-share" => None,
+        "weighted" => Some(Order::Weighted),
+        "round-robin" => Some(Order::RoundRobin),
+        "context-relay" | "p2c" | "least-used" | "usage" | "cost-optimized" | "reset-aware"
+        | "reset-window" | "weekly-reset" | "reset-window-order" | "headroom"
+        | "quota-weighted" | "auto" | "lkgp" | "context-optimized" | "context"
+        | "cache-optimized" | "fusion" | "pipeline" | "quota-share" => None,
         _ => Some(Order::Priority),
     }
 }
@@ -248,6 +257,8 @@ impl<'a> Routes<'a> {
             model: entry.canonical.clone(),
             connections,
             protected: honors_protection && step["fallbackOnlyOnQuotaExhaustion"] == true,
+            group: 0,
+            rotation: None,
         })
     }
 
@@ -257,10 +268,11 @@ impl<'a> Routes<'a> {
         let protected = |step: &Value| honors && step["fallbackOnlyOnQuotaExhaustion"] == true;
         let mut seen = BTreeSet::new();
         let mut results = Vec::new();
-        let mut stack = vec![(root.to_owned(), true, &Value::Null, 0)];
-        while let Some((name, reference, step, depth)) = stack.pop() {
+        let mut stack = vec![(root.to_owned(), true, &Value::Null, 0, 0)];
+        while let Some((name, reference, step, depth, group)) = stack.pop() {
             let Some(combo) = self.combos.get(&name) else {
-                if !reference && let Some(target) = self.model(&name, available, step, honors) {
+                if !reference && let Some(mut target) = self.model(&name, available, step, honors) {
+                    target.group = group;
                     if !results.contains(&target) {
                         results.push(target);
                     }
@@ -272,16 +284,38 @@ impl<'a> Routes<'a> {
             if !connection_filter(step).is_some_and(|ids| ids.is_empty()) || protected(step) {
                 break;
             }
-            if !self.allowed(&name) || !seen.insert(name) || !active(combo) {
+            if !self.allowed(&name)
+                || (depth > 0 && name == root)
+                || !seen.insert((group, name))
+                || !active(combo)
+            {
                 continue;
             }
             let Some(steps) = combo["models"].as_array() else {
                 continue;
             };
-            for step in steps.iter().rev() {
+            let tiers = rotation::tier_order(combo);
+            let mut indices: Vec<_> = (0..steps.len()).collect();
+            if !tiers.is_empty() {
+                indices.sort_by_key(|&i| {
+                    steps[i]["id"]
+                        .as_str()
+                        .and_then(|id| tiers.get(id.trim()))
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                });
+            }
+            for index in indices.into_iter().rev() {
+                let step = &steps[index];
                 if let Some((name, reference)) = step_target(step) {
-                    if !reference || depth <= MAX_DEPTH {
-                        stack.push((name, reference, step, depth + 1));
+                    if depth <= MAX_DEPTH || !(reference || self.combos.contains_key(&name)) {
+                        let group =
+                            if depth == 0 && matches!(order, Order::Weighted | Order::RoundRobin) {
+                                index
+                            } else {
+                                group
+                            };
+                        stack.push((name, reference, step, depth + 1, group));
                     }
                 } else if active(step) && protected(step) {
                     stack.clear();
@@ -364,12 +398,22 @@ pub(crate) async fn targets(
     if !combo && routes.aliases.lookup(model).is_none() && !bare_codex(model) {
         return Ok(None);
     }
-    let available = entries(runtime, key, true, None).await?;
+    let settings = runtime.app.db.catalog_settings().await?;
+    let available = entries_with_settings(runtime, key, true, None, &settings).await?;
     let ordered = if combo {
         let Some((order, mut targets)) = routes.expand(name, &available) else {
             return Err(AppError::ModelNotFound(model.into()));
         };
         match order {
+            Order::Weighted | Order::RoundRobin if !targets.is_empty() => {
+                runtime.dispatch.rotations.order(
+                    name,
+                    order,
+                    &routes.combos[name],
+                    &settings,
+                    &mut targets,
+                )?;
+            }
             Order::Random => crate::selection::shuffle(&mut targets),
             Order::StrictRandom if targets.len() > 1 => {
                 let keys: Vec<_> = targets

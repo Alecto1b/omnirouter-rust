@@ -116,6 +116,7 @@ impl Db {
             let mut s=c.prepare_cached("SELECT key,value FROM key_value WHERE namespace='settings' AND key IN (
                 'blockedProviders','hidePaidModels','modelVisibilityAllowlist','modelVisibilityDenylist',
                 'modelsCatalogPrefixMode','fallbackStrategy','providerStrategies','stickyRoundRobinLimit',
+                'comboStickyRoundRobinLimit','comboDefaults',
                 'sessionAffinityTtlMs','codexSessionAffinityTtlMs','resilienceSettings','modelLockout')")?;
             let mut out=BTreeMap::new();let mut rows=s.query([])?;
             while let Some(r)=rows.next()?{let v:String=r.get(1)?;out.insert(r.get(0)?,serde_json::from_str(&v).map_err(|_|invalid("settings","invalid catalog setting"))?);}Ok(out)
