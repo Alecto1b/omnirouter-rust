@@ -477,6 +477,38 @@ async fn kiro_quota_guard_distinguishes_missing_usage_transient_failure_and_paym
     take(&seen);
 }
 #[tokio::test]
+async fn cloud_code_prefers_rpc_retry_info_over_quota_metadata() {
+    let cases = [
+        ("2m", 120000),
+        ("2h", 7200000),
+        ("1m3.4567s", 63457),
+        ("0s", 120000),
+    ];
+    let (url, seen) = listener(
+        cases
+            .iter()
+            .map(|(delay, _)| Reply {
+                status: 429,
+                ..Reply::json(json!({"error":{"details":[
+                    {"@type":"google.rpc.ErrorInfo","metadata":{"quotaResetDelay":"120s"}},
+                    {"@type":"google.rpc.RetryInfo","retryDelay":delay}
+                ]}}))
+            })
+            .collect(),
+    );
+    let provider = AntigravityProvider::fixture(client(), &url);
+    for (_, ms) in cases {
+        let error = provider
+            .execute(&conn(provider.kind()), "gemini-fixture", &prompt())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.retry_after(), Some(Duration::from_millis(ms)));
+        take(&seen);
+    }
+}
+
+#[tokio::test]
 async fn cloud_code_distinguishes_quota_from_burst_without_disclosing_body() {
     use omniroute_core::error::UpstreamClass;
     let cases = [

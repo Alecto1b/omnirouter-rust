@@ -109,6 +109,7 @@ async fn resolve(
             status,
             class: omniroute_core::error::UpstreamClass::from_status(status),
             message: "upstream cooling down".into(),
+            cap_retry_after: false,
             retry_after: Some((until - chrono::Utc::now()).to_std().unwrap_or_default()),
         }
         .into());
@@ -150,13 +151,19 @@ fn classify(route: &Route, result: &Result<ProviderResponse, AppError>) -> Next 
         status,
         class,
         retry_after,
+        cap_retry_after,
         ..
     } = e
     {
+        let hint = if *cap_retry_after {
+            retry_after.map(|delay| delay.min(route.cooldown.max))
+        } else {
+            *retry_after
+        };
         match (route.kind, *status, *class) {
             (ProviderKind::Codex, 429, _)
             | (ProviderKind::Antigravity, 429, UpstreamClass::Quota) => {
-                let delay = retry_after.filter(|d| !d.is_zero()).unwrap_or_else(|| {
+                let delay = hint.filter(|d| !d.is_zero()).unwrap_or_else(|| {
                     if route.kind == ProviderKind::Codex {
                         route.cooldown.base
                     } else {
@@ -170,7 +177,7 @@ fn classify(route: &Route, result: &Result<ProviderResponse, AppError>) -> Next 
             }
             (ProviderKind::Antigravity, 402 | 403 | 404 | 429 | 501..=599, _)
             | (ProviderKind::Codex, 502 | 503, UpstreamClass::ModelCapacity) => {
-                return Next::Model(*status, *retry_after);
+                return Next::Model(*status, hint);
             }
             _ => {}
         }

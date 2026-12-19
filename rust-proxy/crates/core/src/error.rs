@@ -36,6 +36,7 @@ pub enum UpstreamError {
         class: UpstreamClass,
         message: String,
         retry_after: Option<Duration>,
+        cap_retry_after: bool,
     },
     #[error("upstream transport error: {0}")]
     Transport(#[from] reqwest::Error),
@@ -52,6 +53,7 @@ impl UpstreamError {
             class: UpstreamClass::from_status(status),
             message: message.into(),
             retry_after: None,
+            cap_retry_after: false,
         }
     }
 

@@ -215,6 +215,7 @@ async fn codex_429_blocks_only_its_quota_scope_across_restarts() {
 struct CloudLimit {
     quota: bool,
     hint: Option<Duration>,
+    capped: bool,
     calls: AtomicUsize,
 }
 
@@ -235,10 +236,14 @@ impl ProviderExecutor for CloudLimit {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
             let mut error = UpstreamError::http(429, "fixture");
             if let UpstreamError::Http {
-                class, retry_after, ..
+                class,
+                retry_after,
+                cap_retry_after,
+                ..
             } = &mut error
             {
                 *retry_after = self.hint;
+                *cap_retry_after = self.capped;
                 if self.quota {
                     *class = omniroute_core::error::UpstreamClass::Quota;
                 }
@@ -256,7 +261,12 @@ impl ProviderExecutor for CloudLimit {
 async fn cloud_code_throttles_a_model_and_persists_only_exhausted_families() {
     let path = "/v1/chat/completions";
     let reset = Some(Duration::from_secs(7200));
-    for (quota, hint) in [(false, reset), (true, reset), (true, None)] {
+    for (quota, hint, capped) in [
+        (false, reset, false),
+        (true, reset, false),
+        (true, reset, true),
+        (true, None, false),
+    ] {
         let call = |app, model: &'static str| {
             call_json(app, path, "POST", "fixture-local-caller", body(model))
         };
@@ -267,6 +277,7 @@ async fn cloud_code_throttles_a_model_and_persists_only_exhausted_families() {
         let exec = Arc::new(CloudLimit {
             quota,
             hint,
+            capped,
             calls: AtomicUsize::new(0),
         });
         let app = router(f.state(vec![exec.clone()]));
@@ -290,7 +301,9 @@ async fn cloud_code_throttles_a_model_and_persists_only_exhausted_families() {
                     |row| row.get(0),
                 )
                 .unwrap();
-            if hint.is_some() {
+            if capped {
+                assert!((1790..=1800).contains(&remaining));
+            } else if hint.is_some() {
                 assert!((7190..=7200).contains(&remaining));
             } else {
                 assert!(

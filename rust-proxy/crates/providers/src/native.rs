@@ -72,6 +72,7 @@ pub(crate) fn http_error(r: &reqwest::Response) -> UpstreamError {
         class: UpstreamClass::from_status(status),
         message: "upstream rejected request".to_owned(),
         retry_after,
+        cap_retry_after: false,
     }
 }
 pub(crate) async fn rejected(
@@ -84,10 +85,16 @@ pub(crate) async fn rejected(
         status,
         class,
         retry_after,
+        cap_retry_after,
         ..
     } = &mut err
     {
-        if retry_after.is_none() {
+        if retry_after.is_none() && provider == ProviderKind::Antigravity {
+            if let Some((delay, capped)) = super::antigravity::retry_hint(&body) {
+                *retry_after = Some(delay);
+                *cap_retry_after = capped;
+            }
+        } else if retry_after.is_none() {
             *retry_after = body_retry_after(&body);
         }
         if provider == ProviderKind::Antigravity
