@@ -6,6 +6,7 @@ pub mod error;
 mod health;
 mod management;
 mod model_lock;
+mod responses;
 mod selection;
 
 use axum::{
@@ -52,6 +53,8 @@ fn build(app: AppState, admission: Option<Arc<dyn chat::ChatAdmission>>) -> Rout
         .route("/api/v1/models", models)
         .route("/v1/chat/completions", post(chat::completions))
         .route("/api/v1/chat/completions", post(chat::completions))
+        .route("/v1/responses", post(chat::completions))
+        .route("/api/v1/responses", post(chat::completions))
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &axum::extract::Request| {
                 let route = req

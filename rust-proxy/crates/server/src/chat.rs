@@ -1,4 +1,4 @@
-use crate::{Runtime, error::AppError};
+use crate::{Runtime, error::AppError, responses};
 use async_trait::async_trait;
 use axum::{
     Json,
@@ -52,8 +52,18 @@ pub(crate) async fn completions(
     } else {
         None
     };
-    let Json(mut request) = match Json::<ChatCompletionRequest>::from_request(req, &runtime).await {
-        Ok(v) => v,
+    let responses_api = uri.path().ends_with("/responses");
+    let decoded = if responses_api {
+        Json::<serde_json::Value>::from_request(req, &runtime)
+            .await
+            .map(|Json(body)| responses::request(body, &headers))
+    } else {
+        Json::<ChatCompletionRequest>::from_request(req, &runtime)
+            .await
+            .map(|Json(body)| Ok(body))
+    };
+    let mut request = match decoded {
+        Ok(v) => v?,
         Err(e)
             if e.status() == axum::http::StatusCode::UNPROCESSABLE_ENTITY
                 || e.status() == axum::http::StatusCode::BAD_REQUEST =>
@@ -94,6 +104,7 @@ pub(crate) async fn completions(
             include_usage: true,
         });
     }
+    let response_model = responses_api.then(|| request.model.clone());
     let dispatch =
         async move { dispatch::run(&runtime, &headers, &uri, key.as_ref(), &request).await };
     if !stream {
@@ -101,9 +112,15 @@ pub(crate) async fn completions(
         let ProviderResponse::Json(response) = reply.body else {
             return Err(mode_mismatch());
         };
+        if let Some(model) = response_model {
+            return Ok(with_turn_state(
+                Json(responses::complete(model, response)?),
+                reply.codex_turn_state,
+            ));
+        }
         return Ok(with_turn_state(Json(response), reply.codex_turn_state));
     }
-    stream_response(dispatch, hide_usage).await
+    stream_response(dispatch, hide_usage, response_model).await
 }
 
 fn with_turn_state(body: impl IntoResponse, state: Option<HeaderValue>) -> Response {
@@ -121,6 +138,7 @@ fn mode_mismatch() -> AppError {
 async fn stream_response(
     dispatch: impl Future<Output = Result<ProviderReply, AppError>> + Send + 'static,
     hide_usage: bool,
+    response_model: Option<String>,
 ) -> Result<Response, AppError> {
     let mut pending = Box::pin(async move {
         let reply = dispatch.await?;
@@ -137,17 +155,31 @@ async fn stream_response(
         Err(_) => (None, None),
     };
     let out = async_stream::stream! {
+        let mut responses = response_model.map(responses::Events::new);
+        if let Some(events) = &mut responses {
+            for event in events.start() {
+                yield Ok::<_, Infallible>(event);
+            }
+        }
         let mut upstream = if let Some(stream) = ready {
             stream
         } else {
             loop {
-                yield Ok::<_, Infallible>(Event::default().data(
-                    r#"{"id":"chatcmpl-keepalive","object":"chat.completion.chunk","created":0,"model":"keepalive","choices":[{"index":0,"delta":{},"finish_reason":null}]}"#
-                ));
+                if let Some(events) = &mut responses {
+                    yield Ok(events.keepalive());
+                } else {
+                    yield Ok(Event::default().data(
+                        r#"{"id":"chatcmpl-keepalive","object":"chat.completion.chunk","created":0,"model":"keepalive","choices":[{"index":0,"delta":{},"finish_reason":null}]}"#
+                    ));
+                }
                 match timeout(Duration::from_millis(1500), &mut pending).await {
                     Err(_) => continue,
                     Ok(Ok((stream, _))) => break stream,
                     Ok(Err(error)) => {
+                        if let Some(events) = &mut responses {
+                            yield Ok(events.error(error.error_type()));
+                            return;
+                        }
                         let body = json!({"error":{"message":"Upstream request failed",
                             "type":error.error_type(),"code":error.status().as_u16()}});
                         yield Ok(Event::default().data(body.to_string()));
@@ -159,6 +191,16 @@ async fn stream_response(
         while let Some(next) = upstream.next().await {
             if let Err(e) = &next {
                 tracing::warn!(class = ?e.class(), status = e.client_status().as_u16(), "upstream stream interrupted");
+            }
+            if let Some(events) = &mut responses {
+                let Some(batch) = next.ok().and_then(|chunk| events.push(chunk)) else {
+                    yield Ok(events.error("upstream_error"));
+                    return;
+                };
+                for event in batch {
+                    yield Ok(event);
+                }
+                continue;
             }
             if hide_usage && next.as_ref().is_ok_and(|chunk| chunk.usage.is_some() && chunk.choices.is_empty()) {
                 continue;
@@ -174,6 +216,15 @@ async fn stream_response(
                 return;
             };
             yield Ok(event);
+        }
+        if let Some(mut events) = responses {
+            let Some(batch) = events.finish() else {
+                yield Ok(events.error("upstream_error"));
+                return;
+            };
+            for event in batch {
+                yield Ok(event);
+            }
         }
         yield Ok(Event::default().data("[DONE]"));
     };

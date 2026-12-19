@@ -404,6 +404,8 @@ async fn keyless_permits_unknown_keys_but_not_known_revoked_keys_or_management_h
 
 #[path = "catalog.rs"]
 mod catalog;
+#[path = "responses.rs"]
+mod responses;
 #[path = "retry.rs"]
 mod retry;
 
